@@ -1,0 +1,247 @@
+/// Unit tests for `bmuxcore`'s tmux config parser: comments, quoting, escapes, `\;` bindings,
+/// line continuations, source line numbers, and key-name canonicalization.
+namespace bmuxcore
+
+priv fn ok_commands(move r: Result<Vec<Vec<str>>, Error>) -> Vec<Vec<str>> {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<Vec<str>>(),
+    }
+}
+
+priv fn ok_parsed(move r: Result<Vec<ParsedCommand>, Error>) -> Vec<ParsedCommand> {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<ParsedCommand>(),
+    }
+}
+
+priv fn ok_key(move r: Result<str, Error>) -> str {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn err_line(move r: Result<Vec<ParsedCommand>, Error>) -> u64 {
+    match r {
+        .Ok(_) => 0u64,
+        .Err(.ParseError { line, .. }) => line,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn err_detail(move r: Result<Vec<ParsedCommand>, Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(.ParseError { detail, .. }) => detail,
+        .Err(_) => "",
+    }
+}
+
+test "a plain command tokenizes into its words" {
+    let cmds = ok_commands(tokenize_command_line("set -g mouse on"))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv.len() == 4u64
+    assert argv[0] == "set"
+    assert argv[3] == "on"
+}
+
+test "a bare semicolon splits one line into two commands" {
+    let cmds = ok_commands(tokenize_command_line("set -g mouse on ; set -g status off"))
+    assert cmds.len() == 2u64
+    let first = cmds[0].clone()
+    let second = cmds[1].clone()
+    assert first.len() == 4u64
+    assert second.len() == 4u64
+    assert second[2] == "status"
+}
+
+test "an escaped semicolon stays one literal word inside a binding" {
+    let cmds = ok_commands(tokenize_command_line(r#"bind-key C-a \; send-keys -t 0 ls"#))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv.len() == 7u64
+    assert argv[2] == "\\;"
+    assert argv[3] == "send-keys"
+}
+
+test "a semicolon inside single quotes stays in the word" {
+    let cmds = ok_commands(tokenize_command_line(r#"set -g status-left 'a;b'"#))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv.len() == 4u64
+    assert argv[3] == "a;b"
+}
+
+test "a semicolon inside double quotes stays in the word" {
+    let cmds = ok_commands(tokenize_command_line("set -g status-left \"a;b\""))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv[3] == "a;b"
+}
+
+test "a trailing comment is dropped from the command" {
+    let cmds = ok_commands(tokenize_command_line("set -g mouse on # turn on mouse"))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv.len() == 4u64
+    assert argv[3] == "on"
+}
+
+test "a whole-line comment yields no commands" {
+    let cmds = ok_commands(tokenize_command_line("    # only a comment"))
+    assert cmds.len() == 0u64
+}
+
+test "a hash inside single quotes is part of the word" {
+    let cmds = ok_commands(tokenize_command_line(r#"set -g status-left '#{session_name}'"#))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv[3] == "#{session_name}"
+}
+
+test "a doubled backslash in double quotes becomes one backslash" {
+    let cmds = ok_commands(tokenize_command_line(r#"set -g word "a\\b""#))
+    assert cmds.len() == 1u64
+    let argv = cmds[0].clone()
+    assert argv[3] == "a\\b"
+}
+
+test "parse_config tags every command with its physical line" {
+    let cfg = r#"# leading comment
+set -g mouse on
+set -g status off
+
+set -g base-index 1"#
+    let parsed = ok_parsed(parse_config(cfg))
+    assert parsed.len() == 3u64
+    assert parsed[0].line == 2u64
+    assert parsed[1].line == 3u64
+    assert parsed[2].line == 5u64
+}
+
+test "a backslash continuation joins lines and keeps the starting line" {
+    let cfg = r#"set -g status-left \
+  '#[fg=colour233]'"#
+    let parsed = ok_parsed(parse_config(cfg))
+    assert parsed.len() == 1u64
+    assert parsed[0].line == 1u64
+    let argv = parsed[0].argv.clone()
+    assert argv.len() == 4u64
+    assert argv[3] == "#[fg=colour233]"
+}
+
+test "parse_config rejects an unterminated double quote with its line" {
+    let cfg = r#"set -g mouse on
+set -g status "on"#
+    assert err_line(parse_config(cfg)) == 2u64
+    assert err_detail(parse_config(cfg)) == "unterminated double quote"
+}
+
+test "parse_config rejects an unterminated single quote with its line" {
+    let cfg = "set -g status-left '#{session_name}"
+    assert err_line(parse_config(cfg)) == 1u64
+    assert err_detail(parse_config(cfg)) == "unterminated single quote"
+}
+
+test "if-shell keeps each quoted argument as one word" {
+    let cfg = r#"if-shell -F '#{==:#{session_name},work}' 'set -g status on' 'set -g status off'"#
+    let parsed = ok_parsed(parse_config(cfg))
+    assert parsed.len() == 1u64
+    let argv = parsed[0].argv.clone()
+    assert argv.len() == 5u64
+    assert argv[1] == "-F"
+    assert argv[2] == "#{==:#{session_name},work}"
+    assert argv[3] == "set -g status on"
+    assert argv[4] == "set -g status off"
+}
+
+test "user-keys keeps the escape sequence text of a double-quoted value" {
+    let cfg = "set -s user-keys[0] \"\\e[99~\""
+    let parsed = ok_parsed(parse_config(cfg))
+    assert parsed.len() == 1u64
+    let argv = parsed[0].argv.clone()
+    assert argv.len() == 4u64
+    assert argv[0] == "set"
+    assert argv[1] == "-s"
+    assert argv[2] == "user-keys[0]"
+    assert argv[3] == "\\e[99~"
+}
+
+test "C-Space normalizes to itself" {
+    assert ok_key(normalize_key_name("C-Space")) == "C-Space"
+}
+
+test "M-Enter normalizes from lower case" {
+    assert ok_key(normalize_key_name("m-enter")) == "M-Enter"
+}
+
+test "S-WheelUpPane normalizes from lower case" {
+    assert ok_key(normalize_key_name("s-wheeluppane")) == "S-WheelUpPane"
+}
+
+test "M-WheelDownPane keeps its modifier and camel case" {
+    assert ok_key(normalize_key_name("M-wheeldownpane")) == "M-WheelDownPane"
+}
+
+test "User0 normalizes its case" {
+    assert ok_key(normalize_key_name("user0")) == "User0"
+}
+
+test "C-Left normalizes its key name" {
+    assert ok_key(normalize_key_name("c-left")) == "C-Left"
+}
+
+test "C-Right normalizes its key name" {
+    assert ok_key(normalize_key_name("C-right")) == "C-Right"
+}
+
+test "M-h keeps a plain lower-case letter key" {
+    assert ok_key(normalize_key_name("M-h")) == "M-h"
+}
+
+test "long modifier names and upper-case letters normalize" {
+    assert ok_key(normalize_key_name("ctrl-space")) == "C-Space"
+    assert ok_key(normalize_key_name("C-H")) == "C-H"
+}
+
+test "modifiers canonicalize to control, meta, shift order" {
+    assert ok_key(normalize_key_name("S-M-C-Left")) == "C-M-S-Left"
+}
+
+test "an unquoted nested format keeps its inner semicolon in one word" {
+    let cmds = ok_commands(tokenize_command_line("set -g x #{?#{selection_present},a;b,c} ; set -g y yes"))
+    assert cmds.len() == 2u64
+    let first = cmds[0].clone()
+    let second = cmds[1].clone()
+    assert first.len() == 4u64
+    assert first[3] == "#{?#{selection_present},a;b,c}"
+    assert second.len() == 4u64
+    assert second[3] == "yes"
+}
+
+test "parse_config keeps an unquoted format argument whole across its inner semicolon" {
+    let cfg = "set -g x #{?#{selection_present},a;b,c} ; set -g y yes"
+    let parsed = ok_parsed(parse_config(cfg))
+    assert parsed.len() == 2u64
+    let first = parsed[0].argv.clone()
+    let second = parsed[1].argv.clone()
+    assert first[3] == "#{?#{selection_present},a;b,c}"
+    assert second[3] == "yes"
+    assert parsed[0].line == 1u64
+    assert parsed[1].line == 1u64
+}
+
+test "bare upper-case and lower-case letter keys stay distinct" {
+    assert ok_key(normalize_key_name("H")) == "H"
+    assert ok_key(normalize_key_name("h")) == "h"
+    assert ok_key(normalize_key_name("C-H")) == "C-H"
+    assert ok_key(normalize_key_name("c-h")) == "C-h"
+}
+
+test "an empty key name is rejected" {
+    let r = normalize_key_name("   ")
+    assert r.is_err()
+}

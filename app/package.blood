@@ -1,0 +1,16 @@
+/// `bmux`: the server loop, the client renderer, and the tmux-compatible CLI. Its files are added
+/// by the later cards; `main.blood` arrives with the `cli-main` card.
+Package {
+    name: "bmux"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bmuxcore" }
+        Dep { name: "bmuxnative", allow_ffi: true }
+        Dep { name: "pty", allow_ffi: true }
+        Dep { name: "vt" }
+        // pkg/terminal reads the environment, so its capability must be granted here.
+        Dep { name: "terminal", caps: [.Env] }
+        Dep { name: "ansi" }
+        Dep { name: "ui.tokens" }
+    ]
+}

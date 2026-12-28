@@ -1,0 +1,255 @@
+/// Unit tests for `bmuxcore`'s format expander and `#[...]` style parser: the exact Powerline
+/// status expressions, conditionals and modifiers, deterministic strftime output, and style
+/// resets to the caller's base.
+namespace bmuxcore
+
+priv fn base() -> FormatContext {
+    FormatContext {
+        session_name: "work",
+        window_index: 3u32,
+        window_name: "editor",
+        window_flags: "*",
+        pane_index: 1u32,
+        pane_id: 7u32,
+        pane_tty: "/dev/pts/4",
+        pane_title: "nvim",
+        pane_height: 24u32,
+        pane_width: 80u32,
+        pane_mode: "",
+        copy_cursor_y: 0u32,
+        selection_present: false,
+        window_bigger: false,
+        window_offset_x: 0u32,
+        window_offset_y: 0u32,
+        host_name: "box",
+        utc_offset_s: 0i64,
+        user_opts: Vec.new<(str, str)>(),
+    }
+}
+
+priv fn base_style() -> StyleSpec {
+    StyleSpec {
+        fg: Color { kind: 1u8, r: 250u8, g: 0u8, b: 0u8 },
+        bg: Color { kind: 1u8, r: 233u8, g: 0u8, b: 0u8 },
+        bold: false,
+        reverse: false,
+    }
+}
+
+test "short codes expand to session, window, pane and host fields" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#S #I #W #F #P #H", c, 0i64)
+    assert got == "work 3 editor * 1 box"
+}
+
+test "long variable names expand to their field values" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{session_name}/#{window_index}/#{window_name}/#{window_flags}/#{pane_index}/#{pane_id}/#{pane_tty}", c, 0i64)
+    assert got == "work/3/editor/*/1/%7//dev/pts/4"
+}
+
+test "an unknown variable expands to nothing" {
+    let c: FormatContext = base()
+    let got: str = expand_format("a#{no_such_variable}b", c, 0i64)
+    assert got == "ab"
+}
+
+test "plain text without formats is returned unchanged" {
+    let c: FormatContext = base()
+    let got: str = expand_format("hello", c, 0i64)
+    assert got == "hello"
+}
+
+test "a true variable condition selects the first branch" {
+    let c: FormatContext = base()
+    c.pane_mode = "copy-mode"
+    let got: str = expand_format("#{?pane_mode,yes,no}", c, 0i64)
+    assert got == "yes"
+}
+
+test "an empty variable condition selects the second branch" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{?pane_mode,yes,no}", c, 0i64)
+    assert got == "no"
+}
+
+test "a nested equality condition drives a conditional" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{?#{==:#{session_name},work},match,other}", c, 0i64)
+    assert got == "match"
+}
+
+test "a nested equality condition selects the false branch when unequal" {
+    let c: FormatContext = base()
+    c.session_name = "other"
+    let got: str = expand_format("#{?#{==:#{session_name},work},match,miss}", c, 0i64)
+    assert got == "miss"
+}
+
+test "logical and joins two true comparisons" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{&&:#{==:#{window_index},3},#{==:#{pane_index},1}}", c, 0i64)
+    assert got == "1"
+}
+
+test "logical and reports zero when one comparison is false" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{&&:#{==:#{window_index},3},#{==:#{pane_index},9}}", c, 0i64)
+    assert got == "0"
+}
+
+test "numeric greater-than compares integers" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{>:10,3}", c, 0i64)
+    let no: str = expand_format("#{>:2,3}", c, 0i64)
+    assert got == "1"
+    assert no == "0"
+}
+
+test "the e minus modifier subtracts its two arguments" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{e|-:10,3}", c, 0i64)
+    assert got == "7"
+}
+
+test "the e plus modifier adds its two arguments" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{e|+:10,3}", c, 0i64)
+    assert got == "13"
+}
+
+test "the m regex modifier matches a pane mode substring" {
+    let c: FormatContext = base()
+    c.pane_mode = "copy-mode"
+    let got: str = expand_format("#{m/r:copy-mode,#{pane_mode}}", c, 0i64)
+    assert got == "1"
+}
+
+test "the m regex modifier reports zero for a different pane mode" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{m/r:copy-mode,#{pane_mode}}", c, 0i64)
+    assert got == "0"
+}
+
+test "the equals modifier truncates a long pane title to 21 characters" {
+    let c: FormatContext = base()
+    c.pane_title = "abcdefghijklmnopqrstuvwxyz"
+    let got: str = expand_format("#{=21:pane_title}", c, 0i64)
+    assert got == "abcdefghijklmnopqrstu"
+}
+
+test "the equals modifier leaves a short pane title intact" {
+    let c: FormatContext = base()
+    let got: str = expand_format("#{=21:pane_title}", c, 0i64)
+    assert got == "nvim"
+}
+
+test "a user option expands through the @ prefix" {
+    let c: FormatContext = base()
+    c.user_opts.push(("theme", "double-cyan"))
+    let got: str = expand_format("#{@theme}", c, 0i64)
+    assert got == "double-cyan"
+}
+
+test "copy-status is read from the pane user options" {
+    let c: FormatContext = base()
+    c.user_opts.push(("copy-status", "copied 12 lines"))
+    let got: str = expand_format("#{@copy-status}", c, 0i64)
+    assert got == "copied 12 lines"
+}
+
+test "strftime tokens render a fixed epoch in UTC" {
+    let c: FormatContext = base()
+    let got: str = expand_format("%H:%M %d-%b-%y %a", c, 1735689600i64)
+    assert got == "00:00 01-Jan-25 Wed"
+}
+
+test "the caller-supplied UTC offset shifts the rendered clock" {
+    let c: FormatContext = base()
+    c.utc_offset_s = 3600i64
+    let got: str = expand_format("%H:%M", c, 1735689600i64)
+    assert got == "01:00"
+}
+
+test "the copy-mode right status switches to copy-status" {
+    let c: FormatContext = base()
+    c.pane_mode = "copy-mode"
+    c.user_opts.push(("copy-status", "copied"))
+    let got: str = expand_format("#{?#{m/r:copy-mode,#{pane_mode}},#{@copy-status},#{=21:pane_title} %H:%M %d-%b-%y}", c, 1735689600i64)
+    assert got == "copied"
+}
+
+test "the copy-mode right status falls back to the title and clock" {
+    let c: FormatContext = base()
+    c.pane_title = "abcdefghijklmnopqrstuvwxyz"
+    let got: str = expand_format("#{?#{m/r:copy-mode,#{pane_mode}},#{@copy-status},#{=21:pane_title} %H:%M %d-%b-%y}", c, 1735689600i64)
+    assert got == "abcdefghijklmnopqrstu 00:00 01-Jan-25"
+}
+
+test "selection_present selects the selection branch" {
+    let c: FormatContext = base()
+    c.selection_present = true
+    let got: str = expand_format("#{?selection_present,sel,#{@copy-status}}", c, 0i64)
+    assert got == "sel"
+}
+
+test "window_bigger prefixes the window label only when set" {
+    let c: FormatContext = base()
+    let plain: str = expand_format("#{?window_bigger,^ ,}#I", c, 0i64)
+    assert plain == "3"
+    c.window_bigger = true
+    let bigger: str = expand_format("#{?window_bigger,^ ,}#I", c, 0i64)
+    assert bigger == "^ 3"
+}
+
+test "a style tag turns following text into a colored span" {
+    let base_style_value: StyleSpec = base_style()
+    let spans: Vec<StyledSpan> = parse_styled_spans("#[fg=colour240,bg=colour233,bold]hi", base_style_value)
+    assert spans.len() == 1u64
+    assert spans[0].text == "hi"
+    assert spans[0].style.fg.kind == 1u8
+    assert spans[0].style.fg.r == 240u8
+    assert spans[0].style.bg.r == 233u8
+    assert spans[0].style.bold
+}
+
+test "default resets a span style to the supplied base" {
+    let base_style_value: StyleSpec = base_style()
+    let spans: Vec<StyledSpan> = parse_styled_spans("#[fg=colour81]a#[default]b", base_style_value)
+    assert spans.len() == 2u64
+    assert spans[0].text == "a"
+    assert spans[0].style.fg.r == 81u8
+    assert spans[1].text == "b"
+    assert spans[1].style.fg.r == 250u8
+    assert spans[1].style.bg.r == 233u8
+    assert !spans[1].style.bold
+}
+
+test "named black and default colors resolve in a style tag" {
+    let base_style_value: StyleSpec = base_style()
+    let spans: Vec<StyledSpan> = parse_styled_spans("#[fg=black,bg=default]x", base_style_value)
+    assert spans.len() == 1u64
+    assert spans[0].style.fg.r == 0u8
+    assert spans[0].style.bg.r == 233u8
+}
+
+test "a literal percent before a Powerline chevron is preserved" {
+    let c: FormatContext = base()
+    let got: str = expand_format("90%", c, 0i64)
+    assert got == "90%"
+}
+
+test "the Powerline left segment expands and splits into styled spans" {
+    let c: FormatContext = base()
+    let base_style_value: StyleSpec = base_style()
+    let text: str = expand_format("#[fg=colour233,bg=colour240] #S #[fg=colour240,bg=colour235] #P ", c, 0i64)
+    assert text == "#[fg=colour233,bg=colour240] work #[fg=colour240,bg=colour235] 1 "
+    let spans: Vec<StyledSpan> = parse_styled_spans(text, base_style_value)
+    assert spans.len() == 2u64
+    assert spans[0].text == " work "
+    assert spans[0].style.fg.r == 233u8
+    assert spans[0].style.bg.r == 240u8
+    assert spans[1].text == " 1 "
+    assert spans[1].style.fg.r == 240u8
+    assert spans[1].style.bg.r == 235u8
+}

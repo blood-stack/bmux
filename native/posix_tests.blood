@@ -1,0 +1,469 @@
+/// Live tests for `bmuxnative`'s C boundary: Unix-domain sockets, `poll`, raw `termios`,
+/// `TIOCGWINSZ`, the `SIGWINCH` self-pipe, the server lock, and the `/proc` foreground probe.
+/// Every test builds its sockets, locks and PTY pairs inside its own `std.r#test.TempDir`.
+namespace bmuxnative
+
+/// `ICANON`: canonical, line-buffered input.
+priv const ICANON: u32 = 0o2u32
+/// `ECHO`: input is echoed back to the terminal.
+priv const ECHO: u32 = 0o10u32
+
+/// A PTY pair the caller owns: `(master, slave)`. The slave is opened without claiming the test
+/// process's controlling terminal.
+priv fn open_pty() -> (i32, i32) needs { BmuxNative } fails { std.os.Errno } {
+    let master: i32 = -1i32
+    let slave: i32 = -1i32
+    let _ = BmuxNative.test_pty_open(mut master, mut slave)?
+    (master, slave)
+}
+
+/// Closes a descriptor the shim handed out, raw rather than through `Fd`.
+priv fn close_fd(fd: i32) needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.close(fd)?
+}
+
+/// Whether a probe found a non-empty command name.
+priv fn has_name(name: Option<str>) -> bool {
+    match name {
+        .Some(text) => !text.is_empty(),
+        .None => false,
+    }
+}
+
+test "a new listening socket gets a 0700 directory and a 0600 socket file" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-listen")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let dir: str = std.path.join(root, "sockets")
+        let path: str = std.path.join(dir, "default")
+        let server: Fd = Fd.listen(path)?
+        assert path_mode(dir)? == 0o700u32
+        assert path_mode(path)? == 0o600u32
+        Fd.close(server)?
+    }
+}
+
+/// The `errno` a listen attempt at `path` fails with, or `.None` when it succeeded and the
+/// descriptor it opened was closed again.
+priv fn listen_errno(path: str) -> Option<i32>
+    needs { BmuxNative, std.sys.Fs }
+    fails { std.os.Errno, std.Malformed } {
+    let refused: Option<i32> = try {
+        let opened: Fd = Fd.listen(path)?
+        Fd.close(opened)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+        std.Malformed { .. } => .Some(std.os.EINVAL),
+    }
+    refused
+}
+
+test "a socket path is reusable after the listener closes" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-reuse")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let first: Fd = Fd.listen(path)?
+        Fd.close(first)?
+        let second: Fd = Fd.listen(path)?
+        assert Fd.raw(second) >= 0i32
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(second)?
+        assert Fd.raw(peer) >= 0i32
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(second)?
+    }
+}
+
+test "listen refuses a regular file and leaves its bytes alone" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-file")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        std.sys.write_text(path, "keep me")?
+        assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.File
+        match listen_errno(path)? {
+            .Some(code) => assert code == std.os.EADDRINUSE,
+            .None => assert false,
+        }
+        assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.File
+        assert std.sys.Fs.read_text(path)? == "keep me"
+    }
+}
+
+test "listen refuses a symlink and leaves its target alone" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-link")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let target: str = std.path.join(root, "target")
+        let path: str = std.path.join(root, "default")
+        std.sys.write_text(target, "safe")?
+        std.sys.Fs.symlink(target, path)?
+        assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink
+        match listen_errno(path)? {
+            .Some(code) => assert code == std.os.ELOOP,
+            .None => assert false,
+        }
+        assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_text(target)? == "safe"
+    }
+}
+
+test "listen refuses a live listener and keeps it serving" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-live")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let first: Fd = Fd.listen(path)?
+        match listen_errno(path)? {
+            .Some(code) => assert code == std.os.EADDRINUSE,
+            .None => assert false,
+        }
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(first)?
+        assert Fd.raw(peer) >= 0i32
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(first)?
+    }
+}
+
+test "listen refuses a stale socket outside a private directory" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-shared")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let shared: str = std.path.join(root, "shared")
+        std.sys.Fs.create_dir(shared)?
+        let held: std.os.Fd = std.sys.Fs.open(shared, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move held)
+        std.sys.set_file_mode(held, 0o775u32)?
+        assert path_mode(shared)? == 0o775u32
+        let path: str = std.path.join(shared, "default")
+        let first: Fd = Fd.listen(path)?
+        Fd.close(first)?
+        assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Other
+        match listen_errno(path)? {
+            .Some(code) => assert code == std.os.EPERM,
+            .None => assert false,
+        }
+        assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Other
+    }
+}
+
+test "a client connects and the listener accepts it" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-connect")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        assert Fd.raw(client) >= 0i32
+        assert Fd.raw(peer) >= 0i32
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "bytes written on one socket arrive on the other" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-write")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        let payload: Vec<u8> = std.bytes.of_str("ping")
+        let sent: u64 = Fd.write(client, payload.view_of())?
+        assert sent == 4u64
+        let buf: [u8; 64] = [0u8; 64]
+        match Fd.read(peer, mut buf)? {
+            .Some(n) => {
+                assert n == 4u64
+                assert std.text.from_utf8_slice(buf[0u64..n])? == "ping"
+            },
+            .None => assert false,
+        }
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "a quiet socket reads as no data instead of blocking" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-quiet")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        let buf: [u8; 8] = [0u8; 8]
+        assert Fd.read(peer, mut buf)? is .None
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "a closed peer reads as end of file" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-eof")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        Fd.close(client)?
+        let buf: [u8; 8] = [0u8; 8]
+        match Fd.read(peer, mut buf)? {
+            .Some(n) => assert n == 0u64,
+            .None => assert false,
+        }
+        Fd.close(peer)?
+        Fd.close(server)?
+    }
+}
+
+test "poll reports nothing ready on an idle socket" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-poll-idle")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        let set: [PollFd; 1] = [PollFd { fd: Fd.raw(peer), events: POLL_IN, revents: 0i16 }]
+        assert poll(mut set, 0i32)? == 0u64
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "poll reports a readable socket as soon as the peer writes" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-poll-read")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        let payload: Vec<u8> = std.bytes.of_str("x")
+        assert Fd.write(client, payload.view_of())? == 1u64
+        let set: [PollFd; 1] = [PollFd { fd: Fd.raw(peer), events: POLL_IN, revents: 0i16 }]
+        assert poll(mut set, 0i32)? == 1u64
+        assert (set[0u64].revents & POLL_IN) != 0i16
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "accept reports would-block when no client waits" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-accept-empty")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let refused: bool = try { let _peer = Fd.accept(server)?; false } catch {
+            std.os.Errno { code } => code == std.os.EAGAIN,
+        }
+        assert refused
+        Fd.close(server)?
+    }
+}
+
+test "a held lock refuses a second lock on the same file" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-lock")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "server.lock")
+        let held: Fd = Fd.lock(path)?
+        let refused: bool = try { let _second = Fd.lock(path)?; false } catch {
+            std.os.Errno { code } => code == std.os.EAGAIN,
+            std.Malformed { .. } => false,
+        }
+        assert refused
+        Fd.close(held)?
+        let free: Fd = Fd.lock(path)?
+        assert Fd.raw(free) >= 0i32
+        Fd.close(free)?
+    }
+}
+
+test "raw mode clears canonical input and echo until restored" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let (master, slave) = open_pty()?
+        let before: TtyFlags = tty_flags(slave)?
+        assert (before.lflag & ICANON) != 0u32
+        assert (before.lflag & ECHO) != 0u32
+        tty_raw(slave)?
+        let raw: TtyFlags = tty_flags(slave)?
+        assert (raw.lflag & ICANON) == 0u32
+        assert (raw.lflag & ECHO) == 0u32
+        tty_restore(slave)?
+        assert tty_flags(slave)? == before
+        close_fd(slave)?
+        close_fd(master)?
+    }
+}
+
+test "a terminal reports the size it was given" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let (master, slave) = open_pty()?
+        let want: WinSize = WinSize { rows: 40u16, cols: 100u16, xpixel: 0u16, ypixel: 0u16 }
+        set_winsize(master, want)?
+        let got: WinSize = winsize(slave)?
+        assert got.rows == 40u16
+        assert got.cols == 100u16
+        close_fd(slave)?
+        close_fd(master)?
+    }
+}
+
+test "a socket has no terminal size to report" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-notty")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let not_tty: bool = try { let _size = winsize(Fd.raw(client))?; false } catch {
+            std.os.Errno { code } => code == std.os.ENOTTY,
+        }
+        assert not_tty
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "a SIGWINCH lands as one byte in the self-pipe" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let pipe: Fd = winch_start()?
+        assert winch_drain()? == 0u64
+        winch_raise()?
+        let set: [PollFd; 1] = [PollFd { fd: Fd.raw(pipe), events: POLL_IN, revents: 0i16 }]
+        assert poll(mut set, 0i32)? == 1u64
+        assert winch_drain()? >= 1u64
+        assert winch_drain()? == 0u64
+        winch_stop()?
+    }
+}
+
+test "a stopped self-pipe is closed and starts fresh" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let pipe: Fd = winch_start()?
+        assert Fd.raw(pipe) >= 0i32
+        winch_stop()?
+        let closed: bool = try { let _pending = winch_drain()?; false } catch {
+            std.os.Errno { code } => code == std.os.EBADF,
+        }
+        assert closed
+        let fresh: Fd = winch_start()?
+        assert winch_drain()? == 0u64
+        winch_raise()?
+        assert winch_drain()? >= 1u64
+        winch_stop()?
+    }
+}
+
+test "the test process's command name is readable from proc" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let own: i32 = std.sys.Process.pid().to_i32()
+        match process_comm(own) {
+            .Some(name) => assert !name.is_empty(),
+            .None => assert false,
+        }
+    }
+}
+
+test "the foreground command follows the group proc reports" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let own: i32 = std.sys.Process.pid().to_i32()
+        match tpgid(own) {
+            .Some(group) => {
+                assert group > 0i32
+                assert has_name(process_comm(group))
+                assert has_name(foreground_comm(own))
+            },
+            .None => assert !has_name(foreground_comm(own)),
+        }
+    }
+}
+
+test "an unknown process has no foreground command" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert tpgid(2_147_483_647i32) is .None
+        assert process_comm(2_147_483_647i32) is .None
+        assert foreground_comm(2_147_483_647i32) is .None
+    }
+}
+
+test "a socket can be switched back to non-blocking mode" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-nonblock")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        Fd.nonblock(peer, false)?
+        Fd.nonblock(peer, true)?
+        let buf: [u8; 8] = [0u8; 8]
+        assert Fd.read(peer, mut buf)? is .None
+        Fd.close(peer)?
+        Fd.close(client)?
+        Fd.close(server)?
+    }
+}
+
+test "a write to a disconnected socket fails instead of raising SIGPIPE" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bmux-posix-sigpipe")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = std.path.join(std.r#test.TempDir.path(d), "default")
+        let server: Fd = Fd.listen(path)?
+        let client: Fd = Fd.connect(path)?
+        let peer: Fd = Fd.accept(server)?
+        Fd.close(client)?
+        // The default disposition is how a real server and client run; the shim must turn the
+        // write into `EPIPE` without letting `SIGPIPE` terminate the process.
+        let _ = BmuxNative.test_sigpipe(0i32)?
+        let payload: Vec<u8> = std.bytes.of_str("orphan")
+        let outcome: Option<i32> = try {
+            let _put = Fd.write(peer, payload.view_of())?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        let _ = BmuxNative.test_sigpipe(1i32)?
+        match outcome {
+            .Some(code) => assert code == std.os.EPIPE,
+            .None => assert false,
+        }
+        Fd.close(peer)?
+        Fd.close(server)?
+    }
+}
+
+test "a non-socket write still reaches the descriptor's reader" {
+    provide { BmuxNative, std.sys.SystemFs, std.sys.SystemEnv } {
+        let (master, slave) = open_pty()?
+        let payload: Vec<u8> = std.bytes.of_str("ok\n")
+        let sent: i64 = BmuxNative.write(master, payload.view_of())?
+        assert sent == 3i64
+        let buf: [u8; 8] = [0u8; 8]
+        let got: i64 = BmuxNative.read(slave, mut buf)?
+        assert got == 3i64
+        assert std.text.from_utf8_slice(buf[0u64..3u64])? == "ok\n"
+        close_fd(slave)?
+        close_fd(master)?
+    }
+}

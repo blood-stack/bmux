@@ -1,0 +1,11 @@
+# Vendored Blood packages, copied by scripts/vendor from the pinned v0.0.25 tag.
+/pkg/
+/pkg.new/
+
+# Reference checkouts and per-card worktrees.
+/.ref/
+/.worktrees/
+
+# Build output and the installed binary.
+/build/
+/bmux

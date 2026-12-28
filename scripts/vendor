@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Copies the Blood packages this workspace uses into the git-ignored pkg/, from the exact
+# Blood tag v0.0.25. They must be workspace members: Blood refuses a package's C code when it
+# is fetched instead.
+#
+# Set BLOOD_REF to a local Blood checkout holding the pinned tag, or use .ref/blood.
+set -euo pipefail
+case "${1:-}" in
+  -h|--help) echo "usage: scripts/vendor   (makes pkg/ if it is missing or from another version)"; exit 0 ;;
+  '') ;;
+  *) echo "error: unknown option $1" >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/.."
+want=v0.0.25
+pkgs=(ansi pty terminal ui/tokens verify vt)
+
+ref=${BLOOD_REF:-.ref/blood}
+if [ "$(cat pkg/.version 2>/dev/null)" = "$want" ] && [ -f pkg/vt/package.blood ] \
+   && [ -f pkg/ui/tokens/package.blood ]; then
+  exit 0
+fi
+
+[ -d "$ref" ] || {
+  echo "error: reference checkout $ref is missing. Set BLOOD_REF to a blood-code checkout holding tag $want; do not clone from the network." >&2
+  exit 1
+}
+# The pin is the tag, not the branch tip: a checkout that moved past v0.0.25 still holds the tag
+# and vendors exactly the pinned sources.
+git -C "$ref" rev-parse --verify --quiet "refs/tags/$want^{commit}" >/dev/null || {
+  echo "error: $ref has no tag $want. Check out the tag, or point BLOOD_REF at a $want checkout." >&2
+  exit 1
+}
+at=$(git -C "$ref" describe --tags --exact-match 2>/dev/null || true)
+[ "$at" = "$want" ] || echo "note: $ref is at ${at:-an untagged commit}; vendoring tag $want anyway" >&2
+
+rm -rf pkg.new
+mkdir pkg.new
+git -C "$ref" archive "$want" "${pkgs[@]/#/pkg/}" | tar x -C pkg.new --strip-components=1
+echo "$want" > pkg.new/.version
+rm -rf pkg
+mv pkg.new pkg

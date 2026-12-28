@@ -1,0 +1,394 @@
+/// Unit tests for `bmuxcore`'s copy-mode state machine: history scrolling, a cursor that follows
+/// the view, selections in either drag direction, the copy/exit results of copy and cancel
+/// actions, and mouse drag-end parking inside panes of every height.
+namespace bmuxcore
+
+priv fn pos(row: u64, col: u64) -> CopyPos {
+    CopyPos { abs_row: row, col }
+}
+
+priv fn base_state(row: u64, col: u64, top: u64) -> CopyState {
+    CopyState {
+        active: true,
+        vi: false,
+        cursor: pos(row, col),
+        anchor: .None,
+        scroll_top: top,
+        exit_on_bottom: false,
+        copy_status: "",
+    }
+}
+
+/// Four numbers of an ordered copy range, or four zeroes when the action copied nothing.
+priv fn sel(copy: Option<(CopyPos, CopyPos)>) -> (u64, u64, u64, u64) {
+    match copy {
+        .Some((from, to)) => (from.abs_row, from.col, to.abs_row, to.col),
+        .None => (0u64, 0u64, 0u64, 0u64),
+    }
+}
+
+priv fn no_copy(copy: Option<(CopyPos, CopyPos)>) -> bool {
+    match copy {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+/// Whether a selection anchor is present.
+priv fn anchored(anchor: Option<CopyPos>) -> bool {
+    match anchor {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Whether a selection anchor is absent.
+priv fn no_anchor(anchor: Option<CopyPos>) -> bool {
+    match anchor {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+test "history-top returns the view and the cursor to the first history row" {
+    let st = base_state(99u64, 40u64, 90u64)
+    let r = copy_apply(mut st, "history-top", 1u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 0u64
+    assert st.cursor.abs_row == 0u64
+    assert st.cursor.col == 0u64
+    assert st.active
+    assert !r.exit
+    assert no_copy(r.copy)
+}
+
+test "history-bottom lands the view and the cursor on the last history row" {
+    let st = base_state(0u64, 0u64, 0u64)
+    let r = copy_apply(mut st, "history-bottom", 1u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 90u64
+    assert st.cursor.abs_row == 99u64
+    assert st.cursor.col == 0u64
+    assert !r.exit
+}
+
+test "start-of-line parks the cursor in the first column" {
+    let st = base_state(7u64, 42u64, 0u64)
+    let r = copy_apply(mut st, "start-of-line", 1u32, 100u64, 10u64, 80u64)
+    assert st.cursor.col == 0u64
+    assert st.cursor.abs_row == 7u64
+    assert !r.exit
+}
+
+test "end-of-line moves the cursor to the last column of the pane" {
+    let st = base_state(7u64, 0u64, 0u64)
+    let r = copy_apply(mut st, "end-of-line", 1u32, 100u64, 10u64, 80u64)
+    assert st.cursor.col == 79u64
+    assert st.cursor.abs_row == 7u64
+    assert !r.exit
+}
+
+test "end-of-line keeps a zero-width pane at column zero without underflow" {
+    let st = base_state(7u64, 3u64, 0u64)
+    let r = copy_apply(mut st, "end-of-line", 1u32, 100u64, 10u64, 0u64)
+    assert st.cursor.col == 0u64
+    assert !r.exit
+}
+
+test "begin-selection anchors the selection at the cursor" {
+    let st = base_state(12u64, 5u64, 10u64)
+    let r = copy_apply(mut st, "begin-selection", 1u32, 100u64, 10u64, 80u64)
+    assert anchored(st.anchor)
+    assert st.cursor.abs_row == 12u64
+    assert no_copy(r.copy)
+}
+
+test "stop-selection clears the anchor but stays in copy mode" {
+    let st = base_state(12u64, 5u64, 10u64)
+    st.anchor = .Some(pos(3u64, 1u64))
+    let r = copy_apply(mut st, "stop-selection", 1u32, 100u64, 10u64, 80u64)
+    assert no_anchor(st.anchor)
+    assert st.active
+    assert !r.exit
+}
+
+test "copy-selection-no-clear copies an ordered range and keeps the selection active" {
+    let st = base_state(1u64, 7u64, 0u64)
+    st.anchor = .Some(pos(2u64, 5u64))
+    let r = copy_apply(mut st, "copy-selection-no-clear", 1u32, 100u64, 10u64, 80u64)
+    let range = sel(r.copy)
+    assert range.0 == 1u64
+    assert range.1 == 7u64
+    assert range.2 == 2u64
+    assert range.3 == 5u64
+    assert anchored(st.anchor)
+    assert st.active
+    assert !r.exit
+}
+
+test "copy-pipe-and-cancel copies the ordered range and leaves copy mode" {
+    let st = base_state(1u64, 7u64, 0u64)
+    st.anchor = .Some(pos(2u64, 5u64))
+    let r = copy_apply(mut st, "copy-pipe-and-cancel", 1u32, 100u64, 10u64, 80u64)
+    let range = sel(r.copy)
+    assert range.0 == 1u64
+    assert range.2 == 2u64
+    assert no_anchor(st.anchor)
+    assert !st.active
+    assert r.exit
+}
+
+test "scroll-up moves the view and the cursor up by the requested count" {
+    let st = base_state(99u64, 20u64, 90u64)
+    let r = copy_apply(mut st, "scroll-up", 5u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 85u64
+    assert st.cursor.abs_row == 94u64
+    assert !r.exit
+}
+
+test "scroll-up stops at the first history row" {
+    let st = base_state(8u64, 20u64, 3u64)
+    let r = copy_apply(mut st, "scroll-up", 5u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 0u64
+    assert st.cursor.abs_row == 5u64
+    assert !r.exit
+}
+
+test "scroll-down moves the view and the cursor down by the requested count" {
+    let st = base_state(5u64, 20u64, 0u64)
+    let r = copy_apply(mut st, "scroll-down", 5u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 5u64
+    assert st.cursor.abs_row == 10u64
+    assert !r.exit
+}
+
+test "scroll-down stops at the bottom and parks the cursor on the last row" {
+    let st = base_state(94u64, 20u64, 85u64)
+    let r = copy_apply(mut st, "scroll-down", 5u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 90u64
+    assert st.cursor.abs_row == 99u64
+    assert !r.exit
+}
+
+test "scroll-down with exit-on-bottom stays in copy mode above the bottom" {
+    let st = base_state(0u64, 0u64, 0u64)
+    st.exit_on_bottom = true
+    let r = copy_apply(mut st, "scroll-down", 5u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 5u64
+    assert st.active
+    assert !r.exit
+}
+
+test "scroll-down with exit-on-bottom leaves copy mode at the bottom" {
+    let st = base_state(94u64, 0u64, 85u64)
+    st.exit_on_bottom = true
+    let r = copy_apply(mut st, "scroll-down", 5u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 90u64
+    assert r.exit
+}
+
+test "cursor-up above the view top scrolls the view along with the cursor" {
+    let st = base_state(5u64, 3u64, 5u64)
+    let r = copy_apply(mut st, "cursor-up", 3u32, 100u64, 10u64, 80u64)
+    assert st.cursor.abs_row == 2u64
+    assert st.scroll_top == 2u64
+}
+
+test "cursor-up stops at the first history row" {
+    let st = base_state(3u64, 3u64, 1u64)
+    let r = copy_apply(mut st, "cursor-up", 5u32, 100u64, 10u64, 80u64)
+    assert st.cursor.abs_row == 0u64
+    assert st.scroll_top == 0u64
+}
+
+test "cursor-down below the view bottom scrolls the view along with the cursor" {
+    let st = base_state(9u64, 3u64, 0u64)
+    let r = copy_apply(mut st, "cursor-down", 2u32, 100u64, 10u64, 80u64)
+    assert st.cursor.abs_row == 11u64
+    assert st.scroll_top == 2u64
+}
+
+test "cursor-down stops on the last history row" {
+    let st = base_state(99u64, 3u64, 90u64)
+    let r = copy_apply(mut st, "cursor-down", 5u32, 100u64, 10u64, 80u64)
+    assert st.cursor.abs_row == 99u64
+    assert st.scroll_top == 90u64
+}
+
+test "cursor-left stops at the first column" {
+    let st = base_state(7u64, 0u64, 0u64)
+    let r = copy_apply(mut st, "cursor-left", 4u32, 100u64, 10u64, 80u64)
+    assert st.cursor.col == 0u64
+}
+
+test "cursor-right stops at the last column" {
+    let st = base_state(7u64, 79u64, 0u64)
+    let r = copy_apply(mut st, "cursor-right", 5u32, 100u64, 10u64, 80u64)
+    assert st.cursor.col == 79u64
+}
+
+test "cancel clears the selection and leaves copy mode" {
+    let st = base_state(7u64, 12u64, 0u64)
+    st.anchor = .Some(pos(4u64, 2u64))
+    let r = copy_apply(mut st, "cancel", 1u32, 100u64, 10u64, 80u64)
+    assert no_anchor(st.anchor)
+    assert !st.active
+    assert no_copy(r.copy)
+    assert r.exit
+}
+
+test "a C-a select-all spans the whole history and keeps the selection" {
+    let st = base_state(99u64, 79u64, 90u64)
+    let _ = copy_apply(mut st, "history-top", 1u32, 100u64, 10u64, 80u64)
+    let _ = copy_apply(mut st, "end-of-line", 1u32, 100u64, 10u64, 80u64)
+    let _ = copy_apply(mut st, "begin-selection", 1u32, 100u64, 10u64, 80u64)
+    let _ = copy_apply(mut st, "history-bottom", 1u32, 100u64, 10u64, 80u64)
+    let r = copy_apply(mut st, "copy-selection-no-clear", 1u32, 100u64, 10u64, 80u64)
+    let range = sel(r.copy)
+    assert range.0 == 0u64
+    assert range.2 == 99u64
+    assert anchored(st.anchor)
+    assert !r.exit
+}
+
+test "MouseDragEnd1Pane parks a drag inside a tall pane and copies it" {
+    let st = base_state(25u64, 200u64, 0u64)
+    st.anchor = .Some(pos(2u64, 3u64))
+    let r = copy_apply(mut st, "MouseDragEnd1Pane", 1u32, 100u64, 10u64, 80u64)
+    assert st.cursor.abs_row <= 8u64
+    assert st.cursor.col == 79u64
+    let range = sel(r.copy)
+    assert range.0 == 2u64
+    assert range.1 == 3u64
+    assert range.2 == st.cursor.abs_row
+    assert !st.active
+    assert r.exit
+}
+
+test "MouseDragEnd1Pane parks a drag inside a two-row pane without underflow" {
+    let st = base_state(30u64, 12u64, 0u64)
+    let r = copy_apply(mut st, "MouseDragEnd1Pane", 1u32, 40u64, 2u64, 10u64)
+    assert st.cursor.abs_row <= 1u64
+    assert st.cursor.col == 9u64
+    assert no_copy(r.copy)
+    assert !st.active
+    assert r.exit
+}
+
+test "copy-mode-vi keeps vi mode through an action" {
+    let st = base_state(50u64, 4u64, 40u64)
+    st.vi = true
+    let r = copy_apply(mut st, "scroll-up", 2u32, 100u64, 10u64, 80u64)
+    assert st.vi
+    assert !r.exit
+}
+
+test "empty history and zero dimensions never underflow" {
+    let st = base_state(0u64, 0u64, 0u64)
+    let r = copy_apply(mut st, "scroll-up", 5u32, 0u64, 0u64, 0u64)
+    assert st.scroll_top == 0u64
+    assert st.cursor.abs_row == 0u64
+    assert st.cursor.col == 0u64
+    assert !r.exit
+
+    let down = base_state(0u64, 0u64, 0u64)
+    let r2 = copy_apply(mut down, "history-bottom", 1u32, 0u64, 0u64, 0u64)
+    assert down.scroll_top == 0u64
+    assert down.cursor.abs_row == 0u64
+    assert !r2.exit
+}
+
+test "an unknown action leaves the state untouched" {
+    let st = base_state(12u64, 5u64, 10u64)
+    let r = copy_apply(mut st, "not-an-action", 1u32, 100u64, 10u64, 80u64)
+    assert st.scroll_top == 10u64
+    assert st.cursor.abs_row == 12u64
+    assert no_copy(r.copy)
+    assert !r.exit
+}
+
+test "a shrunk history clamps a stale selection anchor into the remaining rows" {
+    let st = base_state(5u64, 5u64, 0u64)
+    st.anchor = .Some(pos(50u64, 4u64))
+    let r = copy_apply(mut st, "start-of-line", 1u32, 10u64, 5u64, 80u64)
+    match st.anchor {
+        .Some(anchor) => {
+            assert anchor.abs_row == 9u64
+            assert anchor.col == 4u64
+        },
+        .None => assert false,
+    }
+    assert !r.exit
+}
+
+test "a narrowed pane clamps a stale selection anchor column" {
+    let st = base_state(5u64, 5u64, 0u64)
+    st.anchor = .Some(pos(3u64, 50u64))
+    let r = copy_apply(mut st, "start-of-line", 1u32, 100u64, 10u64, 10u64)
+    match st.anchor {
+        .Some(anchor) => {
+            assert anchor.abs_row == 3u64
+            assert anchor.col == 9u64
+        },
+        .None => assert false,
+    }
+    assert !r.exit
+}
+
+test "a copy over an empty history copies nothing" {
+    let st = base_state(0u64, 0u64, 0u64)
+    st.anchor = .Some(pos(0u64, 0u64))
+    let r = copy_apply(mut st, "copy-selection-no-clear", 1u32, 0u64, 0u64, 80u64)
+    assert no_copy(r.copy)
+    assert anchored(st.anchor)
+    assert !r.exit
+}
+
+test "a copy in a zero-width pane copies nothing" {
+    let st = base_state(2u64, 0u64, 0u64)
+    st.anchor = .Some(pos(1u64, 0u64))
+    let r = copy_apply(mut st, "copy-selection-no-clear", 1u32, 5u64, 5u64, 0u64)
+    assert no_copy(r.copy)
+    assert anchored(st.anchor)
+    assert !r.exit
+}
+
+test "MouseDragEnd1Pane parks one row inside the top edge of a tall pane" {
+    let st = base_state(0u64, 4u64, 0u64)
+    st.anchor = .Some(pos(6u64, 2u64))
+    let r = copy_apply(mut st, "MouseDragEnd1Pane", 1u32, 100u64, 10u64, 80u64)
+    assert st.cursor.abs_row == 1u64
+    let range = sel(r.copy)
+    assert range.0 == 1u64
+    assert range.2 == 6u64
+    assert r.exit
+}
+
+test "MouseDragEnd1Pane uses the whole view when history has no interior row" {
+    let st = base_state(0u64, 0u64, 0u64)
+    let r = copy_apply(mut st, "MouseDragEnd1Pane", 1u32, 1u64, 10u64, 5u64)
+    assert st.cursor.abs_row == 0u64
+    assert no_copy(r.copy)
+    assert r.exit
+}
+
+test "cursor-right saturates at the last column without overflowing" {
+    let st = base_state(0u64, 18446744073709551604u64, 0u64)
+    let r = copy_apply(mut st, "cursor-right", 20u32, 5u64, 5u64, 18446744073709551615u64)
+    assert st.cursor.col == 18446744073709551614u64
+    assert !r.exit
+}
+
+test "cursor-down saturates at the last row without overflowing" {
+    let st = base_state(18446744073709551614u64, 0u64, 0u64)
+    let r = copy_apply(mut st, "cursor-down", 20u32, 18446744073709551615u64, 3u64, 5u64)
+    assert st.cursor.abs_row == 18446744073709551614u64
+    assert st.scroll_top == 18446744073709551612u64
+    assert !r.exit
+}
+
+test "scroll-down saturates at the bottom without overflowing" {
+    let st = base_state(18446744073709551614u64, 0u64, 18446744073709551602u64)
+    let r = copy_apply(mut st, "scroll-down", 20u32, 18446744073709551615u64, 3u64, 5u64)
+    assert st.scroll_top == 18446744073709551612u64
+    assert st.cursor.abs_row == 18446744073709551614u64
+    assert !r.exit
+}

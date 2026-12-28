@@ -1,0 +1,13 @@
+/// `bmuxnative`: the only package that talks to C. `shim.c` owns the Unix socket, poll, termios,
+/// flock, and `/proc` foreground-process calls, all prefixed `bmux_*`.
+Package {
+    name: "bmuxnative"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["bmux_*"]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

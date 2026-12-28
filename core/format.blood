@@ -1,0 +1,673 @@
+/// tmux format-string expansion and `#[...]` style parsing for `bmuxcore`.
+///
+/// The expander covers the variables, modifiers, conditional forms and `strftime` tokens the
+/// Powerline status bar in `plans/bmux.md` §6.3 uses. Dates are derived from the caller's
+/// explicit epoch seconds plus `utc_offset_s`, never from the machine clock, so status output is
+/// deterministic in tests. Styles reset to the supplied base rather than to terminal defaults.
+namespace bmuxcore
+
+/// Every value a status format may read, including user options and the UTC offset to render.
+pub struct FormatContext {
+    pub session_name: str,
+    pub window_index: u32,
+    pub window_name: str,
+    pub window_flags: str,
+    pub pane_index: u32,
+    pub pane_id: u32,
+    pub pane_tty: str,
+    pub pane_title: str,
+    pub pane_height: u32,
+    pub pane_width: u32,
+    pub pane_mode: str,
+    pub copy_cursor_y: u32,
+    pub selection_present: bool,
+    pub window_bigger: bool,
+    pub window_offset_x: u32,
+    pub window_offset_y: u32,
+    pub host_name: str,
+    pub utc_offset_s: i64,
+    pub user_opts: Vec<(str, str)>,
+}
+
+/// One run of status text and the style it was drawn with.
+pub struct StyledSpan {
+    pub text: str,
+    pub style: StyleSpec,
+}
+
+/// Expands one format template without interpreting its `#[...]` style tags.
+pub fn expand_format(tpl: str, ctx: FormatContext, now_epoch_s: i64) -> str {
+    expand_text(tpl, ctx, now_epoch_s)
+}
+
+priv const MONTH_SHORT: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+priv const WEEKDAY_SHORT: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+priv fn decimal(v: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, v)
+    out
+}
+
+priv fn decimal_i64(v: i64) -> str {
+    let out: str = ""
+    std.text.push_i64(mut out, v)
+    out
+}
+
+priv fn push_pad2(mut out: str, v: u64) {
+    if v < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+priv fn char_count(s: str) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < s.len() {
+        i += std.text.scalar_len(s.byte(i))
+        n += 1u64
+    }
+    n
+}
+
+priv fn byte_at_char(s: str, n: u64) -> u64 {
+    let i: u64 = 0u64
+    let seen: u64 = 0u64
+    while i < s.len() && seen < n {
+        i += std.text.scalar_len(s.byte(i))
+        seen += 1u64
+    }
+    i
+}
+
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn truthy(v: str) -> bool {
+    !v.is_empty() && v != "0"
+}
+
+priv fn as_i64(s: str) -> Option<i64> {
+    let parsed: Option<i64> = try {
+        .Some(std.text.parse_i64(s)?)
+    } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    parsed
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date, matching the civil calendar tmux uses.
+priv fn days_to_civil(days: i64) -> (i32, u8, u8) {
+    let z: i64 = days + 719468i64
+    let era: i64 = std.i64.div_floor(z, 146097i64)
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - std.i64.div_floor(doe, 1460i64) + std.i64.div_floor(doe, 36524i64)
+        - std.i64.div_floor(doe, 146096i64)) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + std.i64.div_floor(yoe, 4i64) - std.i64.div_floor(yoe, 100i64))
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year: i64 = y + if month <= 2i64 { 1i64 } else { 0i64 }
+    (year.to_i32(), month.to_u8(), day.to_u8())
+}
+
+priv fn weekday_index(days: i64) -> u64 {
+    std.i64.rem_floor(days + 3i64, 7i64).to_u64()
+}
+
+priv fn strftime_fmt(fmt: str, epoch_s: i64, offset_s: i64) -> str {
+    let total: i64 = epoch_s + offset_s
+    let days: i64 = std.i64.div_floor(total, 86400i64)
+    let rem: i64 = total - days * 86400i64
+    let secs: u64 = rem.to_u64()
+    let hour: u64 = secs / 3600u64
+    let minute: u64 = (secs - hour * 3600u64) / 60u64
+    let second: u64 = secs - hour * 3600u64 - minute * 60u64
+    let (year, month, day): (i32, u8, u8) = days_to_civil(days)
+    let wi: u64 = weekday_index(days)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        let b: u8 = fmt.byte(i)
+        if b == 37u8 && i + 1u64 < fmt.len() {
+            let code: u8 = fmt.byte(i + 1u64)
+            if code == 72u8 {
+                push_pad2(mut out, hour)
+            } else if code == 77u8 {
+                push_pad2(mut out, minute)
+            } else if code == 83u8 {
+                push_pad2(mut out, second)
+            } else if code == 100u8 {
+                push_pad2(mut out, day.to_u64())
+            } else if code == 109u8 {
+                push_pad2(mut out, month.to_u64())
+            } else if code == 121u8 {
+                push_pad2(mut out, (year.to_i64() % 100i64).to_u64())
+            } else if code == 89u8 {
+                std.text.push_u64(mut out, year.to_u64())
+            } else if code == 98u8 {
+                out.push(MONTH_SHORT[month.to_u64() - 1u64])
+            } else if code == 97u8 {
+                out.push(WEEKDAY_SHORT[wi])
+            } else if code == 37u8 {
+                out.push("%")
+            } else {
+                out.push("%")
+                out.push(fmt[i + 1u64..i + 2u64])
+            }
+            i += 2u64
+        } else {
+            let step: u64 = if b < 128u8 { 1u64 } else { std.text.scalar_len(b) }
+            out.push(fmt[i..i + step])
+            i += step
+        }
+    }
+    out
+}
+
+priv fn shortcut(c: u8, ctx: FormatContext) -> Option<str> {
+    if c == 83u8 { .Some(ctx.session_name.clone()) }
+    else if c == 73u8 { .Some(decimal(ctx.window_index.to_u64())) }
+    else if c == 87u8 { .Some(ctx.window_name.clone()) }
+    else if c == 70u8 { .Some(ctx.window_flags.clone()) }
+    else if c == 80u8 { .Some(decimal(ctx.pane_index.to_u64())) }
+    else if c == 72u8 { .Some(ctx.host_name.clone()) }
+    else if c == 35u8 { .Some("#") }
+    else { .None }
+}
+
+priv fn user_opt(name: str, ctx: FormatContext) -> Option<str> {
+    let bare: str = if name.starts_with("@") {
+        name[1u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    let i: u64 = 0u64
+    while i < ctx.user_opts.len() {
+        let pair: (str, str) = ctx.user_opts[i].clone()
+        if pair.0 == bare { return .Some(pair.1.clone()) }
+        if pair.0 == name { return .Some(pair.1.clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bare_value(name: str, ctx: FormatContext) -> Option<str> {
+    if name == "session_name" { .Some(ctx.session_name.clone()) }
+    else if name == "window_index" { .Some(decimal(ctx.window_index.to_u64())) }
+    else if name == "window_name" { .Some(ctx.window_name.clone()) }
+    else if name == "window_flags" { .Some(ctx.window_flags.clone()) }
+    else if name == "pane_index" { .Some(decimal(ctx.pane_index.to_u64())) }
+    else if name == "pane_id" {
+        let id: str = "%"
+        std.text.push_u64(mut id, ctx.pane_id.to_u64())
+        .Some(id)
+    }
+    else if name == "pane_tty" { .Some(ctx.pane_tty.clone()) }
+    else if name == "pane_title" { .Some(ctx.pane_title.clone()) }
+    else if name == "pane_height" { .Some(decimal(ctx.pane_height.to_u64())) }
+    else if name == "pane_width" { .Some(decimal(ctx.pane_width.to_u64())) }
+    else if name == "pane_mode" { .Some(ctx.pane_mode.clone()) }
+    else if name == "copy_cursor_y" { .Some(decimal(ctx.copy_cursor_y.to_u64())) }
+    else if name == "selection_present" {
+        .Some(if ctx.selection_present { "1" } else { "0" })
+    }
+    else if name == "window_bigger" { .Some(if ctx.window_bigger { "1" } else { "0" }) }
+    else if name == "window_offset_x" { .Some(decimal(ctx.window_offset_x.to_u64())) }
+    else if name == "window_offset_y" { .Some(decimal(ctx.window_offset_y.to_u64())) }
+    else if name == "host_name" || name == "host" { .Some(ctx.host_name.clone()) }
+    else { user_opt(name, ctx) }
+}
+
+priv fn eval_value(arg: str, ctx: FormatContext, now: i64) -> str {
+    if arg.contains("#{") || arg.contains("#[") {
+        return expand_text(arg, ctx, now)
+    }
+    if arg.is_empty() { return "" }
+    let known: Option<str> = bare_value(arg, ctx)
+    if known is .Some(v) { return v }
+    arg.clone()
+}
+
+priv fn push_slice(mut out: str, s: str, from: u64, to: u64) {
+    out.push(s[from..to])
+}
+
+priv fn split_args(s: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let part: str = ""
+    let depth: u64 = 0u64
+    let bracket: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 35u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 123u8 {
+            depth += 1u64
+            part.push("#{")
+            i += 2u64
+            continue
+        }
+        if b == 123u8 && depth > 0u64 {
+            depth += 1u64
+            part.push("{")
+            i += 1u64
+            continue
+        }
+        if b == 125u8 && depth > 0u64 {
+            depth -= 1u64
+            part.push("}")
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            bracket += 1u64
+        } else if b == 93u8 && bracket > 0u64 {
+            bracket -= 1u64
+        }
+        if b == 44u8 && depth == 0u64 && bracket == 0u64 {
+            parts.push(part.clone())
+            part.clear()
+            i += 1u64
+            continue
+        }
+        let step: u64 = if b < 128u8 { 1u64 } else { std.text.scalar_len(b) }
+        push_slice(mut part, s, i, i + step)
+        i += step
+    }
+    parts.push(part.clone())
+    parts
+}
+
+priv fn expand_text(tpl: str, ctx: FormatContext, now: i64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < tpl.len() {
+        let b: u8 = tpl.byte(i)
+        if b == 35u8 && i + 1u64 < tpl.len() {
+            let n: u8 = tpl.byte(i + 1u64)
+            if n == 123u8 {
+                let j: u64 = i + 2u64
+                let depth: u64 = 1u64
+                while j < tpl.len() && depth > 0u64 {
+                    let c: u8 = tpl.byte(j)
+                    if c == 123u8 { depth += 1u64 }
+                    else if c == 125u8 { depth -= 1u64 }
+                    j += 1u64
+                }
+                if depth == 0u64 {
+                    let expr: str = tpl[i + 2u64..j - 1u64].clone()
+                    out.push(eval_expr(expr, ctx, now))
+                    i = j
+                    continue
+                }
+                out.push("#{")
+                i += 2u64
+                continue
+            }
+            if n == 91u8 {
+                let j: u64 = i + 2u64
+                while j < tpl.len() && tpl.byte(j) != 93u8 { j += 1u64 }
+                if j < tpl.len() {
+                    out.push(tpl[i..j + 1u64])
+                    i = j + 1u64
+                    continue
+                }
+                out.push("#[")
+                i += 2u64
+                continue
+            }
+            let hit: Option<str> = shortcut(n, ctx)
+            if hit is .Some(v) {
+                out.push(v)
+                i += 2u64
+                continue
+            }
+            out.push("#")
+            i += 1u64
+            continue
+        }
+        if b == 37u8 && i + 1u64 < tpl.len() {
+            let code: u8 = tpl.byte(i + 1u64)
+            if code < 128u8 {
+                let token: str = tpl[i..i + 2u64].clone()
+                out.push(strftime_fmt(token, now, ctx.utc_offset_s))
+                i += 2u64
+                continue
+            }
+            out.push("%")
+            i += 1u64
+            continue
+        }
+        let step: u64 = if b < 128u8 { 1u64 } else { std.text.scalar_len(b) }
+        push_slice(mut out, tpl, i, i + step)
+        i += step
+    }
+    out
+}
+
+priv fn truncate_body(head: str, body: str) -> str {
+    let count: u64 = char_count(body)
+    match as_i64(head) {
+        .Some(v) => {
+            if v >= 0i64 {
+                let n: u64 = v.to_u64()
+                if n >= count { return body.clone() }
+                body[0u64..byte_at_char(body, n)].clone()
+            } else {
+                let keep: u64 = (0i64 - v).to_u64()
+                if keep >= count { return body.clone() }
+                body[byte_at_char(body, count - keep)..body.len()].clone()
+            }
+        },
+        .None => body.clone(),
+    }
+}
+
+priv fn ascii_fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn glob_match(p: str, s: str, ignore_case: bool) -> bool {
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let star: u64 = std.u64.MAX
+    let mark: u64 = 0u64
+    while si < s.len() {
+        if pi < p.len() && (p.byte(pi) == 63u8
+            || (if ignore_case { ascii_fold(p.byte(pi)) == ascii_fold(s.byte(si)) }
+                else { p.byte(pi) == s.byte(si) })) {
+            pi += 1u64
+            si += 1u64
+        } else if pi < p.len() && p.byte(pi) == 42u8 {
+            star = pi
+            mark = si
+            pi += 1u64
+        } else if star != std.u64.MAX {
+            pi = star + 1u64
+            mark += 1u64
+            si = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == 42u8 { pi += 1u64 }
+    pi == p.len()
+}
+
+priv fn pattern_match(pattern: str, text: str, regex: bool, ignore_case: bool) -> bool {
+    if regex {
+        let anchored_start: bool = pattern.starts_with("^")
+        let anchored_end: bool = pattern.ends_with("$") && pattern.len() > 0u64
+        let from: u64 = if anchored_start { 1u64 } else { 0u64 }
+        let to: u64 = if anchored_end { pattern.len() - 1u64 } else { pattern.len() }
+        let core: str = pattern[from..to].clone()
+        if anchored_start && anchored_end { return core == text }
+        if anchored_start { return text.starts_with(core) }
+        if anchored_end { return text.ends_with(core) }
+        return text.contains(core)
+    }
+    glob_match(pattern, text, ignore_case)
+}
+
+priv fn parse_hex_byte(s: str) -> u8 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+            else { return 0u8 }
+        v = v * 16u64 + d
+        i += 1u64
+    }
+    v.to_u8()
+}
+
+priv fn parse_color(spec: str, fallback: Color) -> Color {
+    if spec.is_empty() || spec == "default" { return fallback }
+    if spec == "black" { return Color { kind: 1u8, r: 0u8, g: 0u8, b: 0u8 } }
+    if spec == "red" { return Color { kind: 1u8, r: 1u8, g: 0u8, b: 0u8 } }
+    if spec == "green" { return Color { kind: 1u8, r: 2u8, g: 0u8, b: 0u8 } }
+    if spec == "yellow" { return Color { kind: 1u8, r: 3u8, g: 0u8, b: 0u8 } }
+    if spec == "blue" { return Color { kind: 1u8, r: 4u8, g: 0u8, b: 0u8 } }
+    if spec == "magenta" { return Color { kind: 1u8, r: 5u8, g: 0u8, b: 0u8 } }
+    if spec == "cyan" { return Color { kind: 1u8, r: 6u8, g: 0u8, b: 0u8 } }
+    if spec == "white" { return Color { kind: 1u8, r: 7u8, g: 0u8, b: 0u8 } }
+    if spec.starts_with("colour") || spec.starts_with("color") {
+        let at: u64 = if spec.starts_with("colour") { 6u64 } else { 5u64 }
+        let digits: str = spec[at..spec.len()].clone()
+        let parsed: Option<u64> = try {
+            .Some(std.text.parse_u64(digits)?)
+        } catch {
+            std.Overflow { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match parsed {
+            .Some(index) => return Color { kind: 1u8, r: index.to_u8(), g: 0u8, b: 0u8 },
+            .None => return fallback,
+        }
+    }
+    if spec.starts_with("#") && spec.len() == 7u64 {
+        return Color {
+            kind: 3u8,
+            r: parse_hex_byte(spec[1u64..3u64]),
+            g: parse_hex_byte(spec[3u64..5u64]),
+            b: parse_hex_byte(spec[5u64..7u64]),
+        }
+    }
+    fallback
+}
+
+priv fn apply_style_tag(current: StyleSpec, directives: str, base: StyleSpec) -> StyleSpec {
+    let fg: Color = current.fg
+    let bg: Color = current.bg
+    let bold: bool = current.bold
+    let reverse: bool = current.reverse
+    let parts: Vec<str> = split_args(directives)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let d: str = parts[i].clone()
+        if d == "default" {
+            fg = base.fg
+            bg = base.bg
+            bold = base.bold
+            reverse = base.reverse
+        } else if d == "bold" {
+            bold = true
+        } else if d == "nobold" {
+            bold = false
+        } else if d == "reverse" {
+            reverse = true
+        } else if d == "noreverse" {
+            reverse = false
+        } else if d.starts_with("fg=") {
+            fg = parse_color(d[3u64..d.len()], base.fg)
+        } else if d.starts_with("bg=") {
+            bg = parse_color(d[3u64..d.len()], base.bg)
+        }
+        i += 1u64
+    }
+    StyleSpec { fg: fg, bg: bg, bold: bold, reverse: reverse }
+}
+
+priv fn push_span(mut spans: Vec<StyledSpan>, text: str, style: StyleSpec) {
+    if text.is_empty() { return }
+    spans.push(StyledSpan { text: text.clone(), style: style.clone() })
+}
+
+/// Splits status text into runs, applying each `#[fg=...,bg=...,bold,...]` tag as it appears.
+pub fn parse_styled_spans(text: str, base: StyleSpec) -> Vec<StyledSpan> {
+    let spans = Vec.new<StyledSpan>()
+    let current: StyleSpec = base
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 35u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 91u8 {
+            if i > start {
+                push_span(mut spans, text[start..i].clone(), current)
+            }
+            let j: u64 = i + 2u64
+            while j < text.len() && text.byte(j) != 93u8 { j += 1u64 }
+            if j < text.len() {
+                current = apply_style_tag(current, text[i + 2u64..j], base)
+                i = j + 1u64
+            } else {
+                i += 2u64
+            }
+            start = i
+            continue
+        }
+        let b: u8 = text.byte(i)
+        let step: u64 = if b < 128u8 { 1u64 } else { std.text.scalar_len(b) }
+        i += step
+    }
+    if start < text.len() {
+        push_span(mut spans, text[start..text.len()].clone(), current)
+    }
+    spans
+}
+
+priv fn compare_op(op: str, rest: str, ctx: FormatContext, now: i64) -> str {
+    let parts: Vec<str> = split_args(rest)
+    if parts.len() < 2u64 { return "0" }
+    let a: str = eval_value(parts[0].clone(), ctx, now)
+    let b: str = eval_value(parts[1].clone(), ctx, now)
+    if op == "==" { return if a == b { "1" } else { "0" } }
+    if op == "!=" { return if a != b { "1" } else { "0" } }
+    let na: Option<i64> = as_i64(a)
+    let nb: Option<i64> = as_i64(b)
+    if na is .Some(x) && nb is .Some(y) {
+        if op == ">" { return if x > y { "1" } else { "0" } }
+        if op == ">=" { return if x >= y { "1" } else { "0" } }
+        if op == "<" { return if x < y { "1" } else { "0" } }
+        if op == "<=" { return if x <= y { "1" } else { "0" } }
+    }
+    "0"
+}
+
+priv fn numeric_op(op: str, rest: str, ctx: FormatContext, now: i64) -> str {
+    let parts: Vec<str> = split_args(rest)
+    if parts.len() < 2u64 { return "" }
+    let a: str = eval_value(parts[0].clone(), ctx, now)
+    let b: str = eval_value(parts[1].clone(), ctx, now)
+    match as_i64(a) {
+        .Some(x) => match as_i64(b) {
+            .Some(y) => {
+                if op == "+" { return decimal_i64(x + y) }
+                if op == "-" { return decimal_i64(x - y) }
+                if op == "*" { return decimal_i64(x * y) }
+                if op == "/" { return if y == 0i64 { "0" } else { decimal_i64(std.i64.div_floor(x, y)) } }
+                if op == "m" || op == "%" { return if y == 0i64 { "0" } else { decimal_i64(std.i64.rem_floor(x, y)) } }
+                if op == "==" { return if x == y { "1" } else { "0" } }
+                if op == "!=" { return if x != y { "1" } else { "0" } }
+                if op == ">" { return if x > y { "1" } else { "0" } }
+                if op == ">=" { return if x >= y { "1" } else { "0" } }
+                if op == "<" { return if x < y { "1" } else { "0" } }
+                if op == "<=" { return if x <= y { "1" } else { "0" } }
+                ""
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn eval_expr(expr: str, ctx: FormatContext, now: i64) -> str {
+    let len: u64 = expr.len()
+    if len == 0u64 { return "" }
+    if expr.starts_with("?") {
+        let parts: Vec<str> = split_args(expr[1u64..len])
+        if parts.len() < 2u64 { return "" }
+        let cond: str = eval_value(parts[0].clone(), ctx, now)
+        let branch: str = if truthy(cond) {
+            parts[1].clone()
+        } else if parts.len() >= 3u64 {
+            parts[2].clone()
+        } else {
+            ""
+        }
+        return expand_text(branch, ctx, now)
+    }
+    if expr.starts_with("&&:") {
+        let parts: Vec<str> = split_args(expr[3u64..len])
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let v: str = eval_value(parts[i].clone(), ctx, now)
+            if !truthy(v) { return "0" }
+            i += 1u64
+        }
+        return "1"
+    }
+    if expr.starts_with("||:") {
+        let parts: Vec<str> = split_args(expr[3u64..len])
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let v: str = eval_value(parts[i].clone(), ctx, now)
+            if truthy(v) { return "1" }
+            i += 1u64
+        }
+        return "0"
+    }
+    if expr.starts_with("e|") {
+        let rest: str = expr[2u64..len].clone()
+        let colon_at: Option<u64> = find_byte(rest, 58u8)
+        if colon_at is .Some(colon) {
+            let spec: str = rest[0u64..colon].clone()
+            let op: str = match find_byte(spec, 124u8) {
+                .Some(v) => spec[0u64..v].clone(),
+                .None => spec,
+            }
+            return numeric_op(op, rest[colon + 1u64..rest.len()], ctx, now)
+        }
+        return ""
+    }
+    if expr.starts_with("m/") {
+        let rest: str = expr[2u64..len].clone()
+        let colon_at: Option<u64> = find_byte(rest, 58u8)
+        if colon_at is .Some(colon) {
+            let flags: str = rest[0u64..colon].clone()
+            let parts: Vec<str> = split_args(rest[colon + 1u64..rest.len()])
+            if parts.len() < 2u64 { return "0" }
+            let pattern: str = eval_value(parts[0].clone(), ctx, now)
+            let text: str = eval_value(parts[1].clone(), ctx, now)
+            let hit: bool = pattern_match(pattern, text, flags.contains("r"), flags.contains("i"))
+            return if hit { "1" } else { "0" }
+        }
+        return "0"
+    }
+    if expr.starts_with("==:") { return compare_op("==", expr[3u64..len], ctx, now) }
+    if expr.starts_with("!=:") { return compare_op("!=", expr[3u64..len], ctx, now) }
+    if expr.starts_with(">=:") { return compare_op(">=", expr[3u64..len], ctx, now) }
+    if expr.starts_with("<=:") { return compare_op("<=", expr[3u64..len], ctx, now) }
+    if expr.starts_with(">:") { return compare_op(">", expr[2u64..len], ctx, now) }
+    if expr.starts_with("<:") { return compare_op("<", expr[2u64..len], ctx, now) }
+    if expr.starts_with("=") && len > 1u64 && expr.byte(1u64) != 61u8 {
+        let rest: str = expr[1u64..len].clone()
+        let colon_at: Option<u64> = find_byte(rest, 58u8)
+        if colon_at is .Some(colon) {
+            let head: str = rest[0u64..colon].clone()
+            let body: str = eval_value(rest[colon + 1u64..rest.len()].clone(), ctx, now)
+            return truncate_body(head, body)
+        }
+        return ""
+    }
+    if expr.starts_with("n:") {
+        let body: str = eval_value(expr[2u64..len].clone(), ctx, now)
+        return decimal(char_count(body))
+    }
+    let known: Option<str> = bare_value(expr.clone(), ctx)
+    if known is .Some(v) { return v }
+    ""
+}

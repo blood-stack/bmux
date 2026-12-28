@@ -1,0 +1,475 @@
+/// Binary split-tree layout for `bmuxcore`: a tree of leaves and two-way splits, turned into pane
+/// rectangles with exactly one separator cell between siblings, plus pane split/remove surgery,
+/// directional neighbor choice, and the five tmux `select-layout` presets.
+///
+/// The tree carries no geometry. `compute_rects` derives every rect from the root `area`, so a
+/// resize only recomputes: the first child of a split takes `ratio_bp` basis points of the
+/// splittable span (the parent width or height minus the one separator cell) and the second child
+/// takes the rest, which means an odd leftover cell always lands on the second child.
+namespace bmuxcore
+
+/// One node of the pane split tree: a leaf pane, or a split that divides its rect in two.
+///
+/// `SplitAxis.Horizontal` divides the width (children side by side); `SplitAxis.Vertical` divides
+/// the height (children stacked). `ratio_bp` is the first child's share of the splittable span in
+/// basis points, `0 ..= 10000`.
+pub enum LayoutNode {
+    Leaf { pane: PaneId }
+    Split { axis: SplitAxis, ratio_bp: u16, first: Box<LayoutNode>, second: Box<LayoutNode> }
+}
+
+/// The default split share: half of the span for each side, with the leftover cell on the second.
+const EVEN_SHARE_BP: u16 = 5000u16
+
+/// Basis points of one first-child share.
+const FULL_SHARE_BP: u64 = 10000u64
+
+/// Every pane rect under `node`, in tree order, each confined to `area`.
+///
+/// Siblings are separated by exactly one column (horizontal split) or one row (vertical split), so
+/// the two children share the parent span minus that separator and their outer edges still meet the
+/// parent bounds exactly.
+pub fn compute_rects(node: LayoutNode, area: Rect) -> Vec<(PaneId, Rect)> {
+    let out = Vec.new<(PaneId, Rect)>()
+    fill(node, area, mut out)
+    out
+}
+
+/// Splits `target` in the tree, adding `new_pane` after it along `axis`.
+///
+/// The target keeps its slot as the first child and the new pane becomes the second. A missing
+/// target, or a `new_pane` already in the tree, is `Error.InvalidTarget`.
+pub fn split_pane(root: LayoutNode, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> Result<LayoutNode, Error> {
+    if !holds(root, target.raw) {
+        return .Err(.InvalidTarget { detail: "pane to split is not in the layout" })
+    }
+    if holds(root, new_pane.raw) {
+        return .Err(.InvalidTarget { detail: "new pane is already in the layout" })
+    }
+    .Ok(split_at(root, target.raw, new_pane.raw, axis.clone()))
+}
+
+/// Splits `target` only when its rect in `area` has room for two minimum panes.
+///
+/// A horizontal split needs five columns (two minimum two-column panes around one separator); a
+/// vertical split needs three rows (two one-row panes around one separator). Anything smaller is
+/// `Error.LimitExceeded`.
+pub fn split_pane_at(root: LayoutNode, area: Rect, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> Result<LayoutNode, Error> {
+    if !holds(root, target.raw) {
+        return .Err(.InvalidTarget { detail: "pane to split is not in the layout" })
+    }
+    let found = match find_rect(compute_rects(root.clone(), area), target.raw) {
+        .Some(rect) => rect,
+        .None => return .Err(.InvalidTarget { detail: "pane to split is not in the layout" }),
+    }
+    let fits: bool = if axis is .Horizontal {
+        found.w >= 5u32 && found.h >= 1u32
+    } else {
+        found.h >= 3u32 && found.w >= 2u32
+    }
+    if !fits {
+        return .Err(.LimitExceeded { detail: "pane is too small to split" })
+    }
+    split_pane(root, target, new_pane, axis)
+}
+
+/// Removes `target` from the tree and collapses the parent whose other child becomes the only one.
+///
+/// Removing the last remaining pane returns `Option.None`; a target that is not in the tree leaves
+/// the layout unchanged.
+pub fn remove_pane(root: LayoutNode, target: PaneId) -> Option<LayoutNode> {
+    without(root, target.raw)
+}
+
+/// The closest pane whose edge overlaps and lies in `dir` from `from`, or `Option.None`.
+///
+/// A candidate must overlap the from pane's edge in the perpendicular direction. The largest
+/// overlap wins; equal overlaps are decided by the smaller gap between the edges.
+pub fn neighbor_pane(rects: [(PaneId, Rect)], from: PaneId, dir: Direction) -> Option<PaneId> {
+    let oi = match index_of(rects, from.raw) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let origin = rects[oi].1.clone()
+    let best: Option<u64> = .None
+    let best_overlap: u32 = 0u32
+    let best_gap: u32 = 0u32
+    for i in 0u64..rects.len() {
+        if i != oi {
+            let near = rects[i].1.clone()
+            match candidate(origin, near, dir) {
+                .Some((overlap, gap)) => {
+                    if overlap > best_overlap || (overlap == best_overlap && gap < best_gap) {
+                        best = .Some(i)
+                        best_overlap = overlap
+                        best_gap = gap
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    match best {
+        .Some(i) => .Some(PaneId { raw: rects[i].0.raw }),
+        .None => .None,
+    }
+}
+
+/// Builds the deterministic split tree for `panes` under one tmux layout preset.
+///
+/// `EvenHorizontal` spreads panes into equal columns, `EvenVertical` into equal rows,
+/// `MainHorizontal` keeps the first pane on top at half height with the rest in a bottom row,
+/// `MainVertical` keeps the first pane left at half width with the rest stacked right, and `Tiled`
+/// fills the narrowest grid of `ceil(sqrt(n))` columns. An empty pane list, or an area without room
+/// for every pane at its minimum size, yields `Option.None`.
+pub fn apply_preset(panes: [PaneId], preset: LayoutPreset, area: Rect) -> Option<LayoutNode> {
+    let n: u64 = panes.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n == 1u64 {
+        return .Some(.Leaf { pane: PaneId { raw: panes[0u64].raw } })
+    }
+    if preset is .EvenHorizontal {
+        if !fits_even_h(area, n) {
+            return .None
+        }
+        return .Some(chain_h(panes, 0u64, n, area))
+    }
+    if preset is .EvenVertical {
+        if !fits_even_v(area, n) {
+            return .None
+        }
+        return .Some(chain_v(panes, 0u64, n, area))
+    }
+    if preset is .MainHorizontal {
+        if !fits_main_h(area, n) {
+            return .None
+        }
+        return .Some(main_h(panes, n, area))
+    }
+    if preset is .MainVertical {
+        if !fits_main_v(area, n) {
+            return .None
+        }
+        return .Some(main_v(panes, n, area))
+    }
+    let cols: u64 = grid_cols(n)
+    let rows: u64 = (n + cols - 1u64) / cols
+    if !fits_grid(area, cols, rows) {
+        return .None
+    }
+    .Some(tiled_columns(panes, n, cols, 0u64, area))
+}
+
+/// Walks the tree, appending one `(pane, rect)` per leaf.
+priv fn fill(node: LayoutNode, area: Rect, mut out: Vec<(PaneId, Rect)>) {
+    match node {
+        .Leaf { pane } => out.push((PaneId { raw: pane.raw }, area.clone())),
+        .Split { axis, ratio_bp, first, second } => {
+            match axis {
+                .Horizontal => {
+                    let span: u32 = if area.w > 0u32 { area.w - 1u32 } else { 0u32 }
+                    let first_w: u32 = share(span, ratio_bp)
+                    let second_w: u32 = span - first_w
+                    let first_area: Rect = Rect { x: area.x, y: area.y, w: first_w, h: area.h }
+                    let second_area: Rect = Rect { x: area.x + first_w + 1u32, y: area.y, w: second_w, h: area.h }
+                    fill(first.view().to_owned(), first_area, mut out)
+                    fill(second.view().to_owned(), second_area, mut out)
+                },
+                .Vertical => {
+                    let span: u32 = if area.h > 0u32 { area.h - 1u32 } else { 0u32 }
+                    let first_h: u32 = share(span, ratio_bp)
+                    let second_h: u32 = span - first_h
+                    let first_area: Rect = Rect { x: area.x, y: area.y, w: area.w, h: first_h }
+                    let second_area: Rect = Rect { x: area.x, y: area.y + first_h + 1u32, w: area.w, h: second_h }
+                    fill(first.view().to_owned(), first_area, mut out)
+                    fill(second.view().to_owned(), second_area, mut out)
+                },
+            }
+        },
+    }
+}
+
+/// The first child's share of `span` in basis points, clamped to 10000.
+priv fn share(span: u32, ratio_bp: u16) -> u32 {
+    let bp: u64 = if ratio_bp > 10000u16 { FULL_SHARE_BP } else { ratio_bp.to_u64() }
+    (span.to_u64() * bp / FULL_SHARE_BP).to_u32()
+}
+
+/// Whether pane `target` is anywhere in `node`.
+priv fn holds(node: LayoutNode, target: u32) -> bool {
+    match node {
+        .Leaf { pane } => pane.raw == target,
+        .Split { first, second, .. } => holds(first.view(), target) || holds(second.view(), target),
+    }
+}
+
+/// Rebuilds `node` with a split of the first leaf whose pane is `target`, or unchanged when absent.
+priv fn split_at(node: LayoutNode, target: u32, fresh: u32, axis: SplitAxis) -> LayoutNode {
+    match node {
+        .Leaf { pane } => {
+            if pane.raw == target {
+                .Split {
+                    axis: axis.clone(),
+                    ratio_bp: EVEN_SHARE_BP,
+                    first: Box.new(.Leaf { pane: PaneId { raw: target } }),
+                    second: Box.new(.Leaf { pane: PaneId { raw: fresh } }),
+                }
+            } else {
+                .Leaf { pane: PaneId { raw: pane.raw } }
+            }
+        },
+        .Split { axis: parent_axis, ratio_bp, first, second } => {
+            if holds(first.view(), target) {
+                .Split {
+                    axis: parent_axis,
+                    ratio_bp,
+                    first: Box.new(split_at(first.view().to_owned(), target, fresh, axis.clone())),
+                    second: Box.new(second.view().to_owned()),
+                }
+            } else {
+                .Split {
+                    axis: parent_axis,
+                    ratio_bp,
+                    first: Box.new(first.view().to_owned()),
+                    second: Box.new(split_at(second.view().to_owned(), target, fresh, axis.clone())),
+                }
+            }
+        },
+    }
+}
+
+/// `node` without pane `target`: `Option.None` when that subtree is gone, otherwise the rebuilt one.
+priv fn without(node: LayoutNode, target: u32) -> Option<LayoutNode> {
+    match node {
+        .Leaf { pane } => if pane.raw == target { .None } else { .Some(.Leaf { pane: PaneId { raw: pane.raw } }) },
+        .Split { axis, ratio_bp, first, second } => {
+            let left = without(first.view().to_owned(), target)
+            let right = without(second.view().to_owned(), target)
+            match (left, right) {
+                (.Some(a), .Some(b)) => .Some(.Split { axis, ratio_bp, first: Box.new(a), second: Box.new(b) }),
+                (.Some(a), .None) => .Some(a),
+                (.None, .Some(b)) => .Some(b),
+                (.None, .None) => .None,
+            }
+        },
+    }
+}
+
+/// A candidate neighbor of `o` in `dir`: `(edge overlap, gap)` measured across the split.
+priv fn candidate(o: Rect, r: Rect, dir: Direction) -> Option<(u32, u32)> {
+    if dir is .Left {
+        if r.x + r.w <= o.x {
+            let overlap: u32 = overlap_v(o, r)
+            if overlap > 0u32 {
+                return .Some((overlap, o.x - (r.x + r.w)))
+            }
+        }
+        return .None
+    }
+    if dir is .Right {
+        if o.x + o.w <= r.x {
+            let overlap: u32 = overlap_v(o, r)
+            if overlap > 0u32 {
+                return .Some((overlap, r.x - (o.x + o.w)))
+            }
+        }
+        return .None
+    }
+    if dir is .Up {
+        if r.y + r.h <= o.y {
+            let overlap: u32 = overlap_h(o, r)
+            if overlap > 0u32 {
+                return .Some((overlap, o.y - (r.y + r.h)))
+            }
+        }
+        return .None
+    }
+    if o.y + o.h <= r.y {
+        let overlap: u32 = overlap_h(o, r)
+        if overlap > 0u32 {
+            return .Some((overlap, r.y - (o.y + o.h)))
+        }
+    }
+    .None
+}
+
+/// Vertical overlap of the two rects, or 0 when they share no row.
+priv fn overlap_v(a: Rect, b: Rect) -> u32 {
+    let top: u32 = max_u32(a.y, b.y)
+    let bottom: u32 = min_u32(a.y + a.h, b.y + b.h)
+    if bottom > top { bottom - top } else { 0u32 }
+}
+
+/// Horizontal overlap of the two rects, or 0 when they share no column.
+priv fn overlap_h(a: Rect, b: Rect) -> u32 {
+    let left: u32 = max_u32(a.x, b.x)
+    let right: u32 = min_u32(a.x + a.w, b.x + b.w)
+    if right > left { right - left } else { 0u32 }
+}
+
+/// Index of the rect whose pane raw number is `raw`.
+priv fn index_of(rects: [(PaneId, Rect)], raw: u32) -> Option<u64> {
+    for i in 0u64..rects.len() {
+        if rects[i].0.raw == raw {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A copy of the rect whose pane raw number is `raw`.
+priv fn find_rect(rects: [(PaneId, Rect)], raw: u32) -> Option<Rect> {
+    for i in 0u64..rects.len() {
+        if rects[i].0.raw == raw {
+            return .Some(rects[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// `count` panes from `start` laid left to right in equal columns.
+priv fn chain_h(panes: [PaneId], start: u64, count: u64, area: Rect) -> LayoutNode {
+    if count <= 1u64 {
+        return .Leaf { pane: PaneId { raw: panes[start].raw } }
+    }
+    let span: u32 = if area.w > 0u32 { area.w - 1u32 } else { 0u32 }
+    let ratio_bp: u16 = (FULL_SHARE_BP / count).to_u16()
+    let first_w: u32 = share(span, ratio_bp)
+    let second_w: u32 = span - first_w
+    let rest: Rect = Rect { x: area.x + first_w + 1u32, y: area.y, w: second_w, h: area.h }
+    .Split {
+        axis: .Horizontal,
+        ratio_bp,
+        first: Box.new(.Leaf { pane: PaneId { raw: panes[start].raw } }),
+        second: Box.new(chain_h(panes, start + 1u64, count - 1u64, rest)),
+    }
+}
+
+/// `count` panes from `start` laid top to bottom in equal rows.
+priv fn chain_v(panes: [PaneId], start: u64, count: u64, area: Rect) -> LayoutNode {
+    if count <= 1u64 {
+        return .Leaf { pane: PaneId { raw: panes[start].raw } }
+    }
+    let span: u32 = if area.h > 0u32 { area.h - 1u32 } else { 0u32 }
+    let ratio_bp: u16 = (FULL_SHARE_BP / count).to_u16()
+    let first_h: u32 = share(span, ratio_bp)
+    let second_h: u32 = span - first_h
+    let rest: Rect = Rect { x: area.x, y: area.y + first_h + 1u32, w: area.w, h: second_h }
+    .Split {
+        axis: .Vertical,
+        ratio_bp,
+        first: Box.new(.Leaf { pane: PaneId { raw: panes[start].raw } }),
+        second: Box.new(chain_v(panes, start + 1u64, count - 1u64, rest)),
+    }
+}
+
+/// The master pane on top at half height, the rest in one bottom row.
+priv fn main_h(panes: [PaneId], n: u64, area: Rect) -> LayoutNode {
+    let span: u32 = if area.h > 0u32 { area.h - 1u32 } else { 0u32 }
+    let master_h: u32 = share(span, EVEN_SHARE_BP)
+    let bottom_h: u32 = span - master_h
+    let bottom: Rect = Rect { x: area.x, y: area.y + master_h + 1u32, w: area.w, h: bottom_h }
+    .Split {
+        axis: .Vertical,
+        ratio_bp: EVEN_SHARE_BP,
+        first: Box.new(.Leaf { pane: PaneId { raw: panes[0u64].raw } }),
+        second: Box.new(chain_h(panes, 1u64, n - 1u64, bottom)),
+    }
+}
+
+/// The master pane left at half width, the rest stacked in one right column.
+priv fn main_v(panes: [PaneId], n: u64, area: Rect) -> LayoutNode {
+    let span: u32 = if area.w > 0u32 { area.w - 1u32 } else { 0u32 }
+    let master_w: u32 = share(span, EVEN_SHARE_BP)
+    let right_w: u32 = span - master_w
+    let right: Rect = Rect { x: area.x + master_w + 1u32, y: area.y, w: right_w, h: area.h }
+    .Split {
+        axis: .Horizontal,
+        ratio_bp: EVEN_SHARE_BP,
+        first: Box.new(.Leaf { pane: PaneId { raw: panes[0u64].raw } }),
+        second: Box.new(chain_v(panes, 1u64, n - 1u64, right)),
+    }
+}
+
+/// The tiled grid: split width into `cols` columns, each column stacked in equal rows.
+priv fn tiled_columns(panes: [PaneId], n: u64, cols: u64, ci: u64, area: Rect) -> LayoutNode {
+    let size: u64 = chunk(n, cols, ci)
+    let start: u64 = chunk_start(n, cols, ci)
+    if ci + 1u64 >= cols {
+        return chain_v(panes, start, size, area)
+    }
+    let span: u32 = if area.w > 0u32 { area.w - 1u32 } else { 0u32 }
+    let ratio_bp: u16 = (FULL_SHARE_BP / (cols - ci)).to_u16()
+    let first_w: u32 = share(span, ratio_bp)
+    let second_w: u32 = span - first_w
+    let first_area: Rect = Rect { x: area.x, y: area.y, w: first_w, h: area.h }
+    let rest: Rect = Rect { x: area.x + first_w + 1u32, y: area.y, w: second_w, h: area.h }
+    .Split {
+        axis: .Horizontal,
+        ratio_bp,
+        first: Box.new(chain_v(panes, start, size, first_area)),
+        second: Box.new(tiled_columns(panes, n, cols, ci + 1u64, rest)),
+    }
+}
+
+/// Panes in tiled column `ci`: the even share plus one for every early remainder.
+priv fn chunk(n: u64, cols: u64, ci: u64) -> u64 {
+    n / cols + if ci < n % cols { 1u64 } else { 0u64 }
+}
+
+/// The first pane index owned by tiled column `ci`.
+priv fn chunk_start(n: u64, cols: u64, ci: u64) -> u64 {
+    (n / cols) * ci + min_u64(ci, n % cols)
+}
+
+/// Columns in the narrowest square grid that holds `n` panes.
+priv fn grid_cols(n: u64) -> u64 {
+    for c in 1u64..=n {
+        if c * c >= n {
+            return c
+        }
+    }
+    n
+}
+
+/// Whether `area` holds `n` panes of two columns each across, with separators.
+priv fn fits_even_h(area: Rect, n: u64) -> bool {
+    area.w.to_u64() >= 3u64 * n - 1u64 && area.h >= 1u32
+}
+
+/// Whether `area` holds `n` panes of one row each down, with separators.
+priv fn fits_even_v(area: Rect, n: u64) -> bool {
+    area.h.to_u64() >= 2u64 * n - 1u64 && area.w >= 2u32
+}
+
+/// Whether `area` holds a master row plus `n - 1` panes of two columns across.
+priv fn fits_main_h(area: Rect, n: u64) -> bool {
+    area.h >= 3u32 && area.w.to_u64() >= 3u64 * (n - 1u64) - 1u64
+}
+
+/// Whether `area` holds a master column plus `n - 1` panes of one row each down.
+priv fn fits_main_v(area: Rect, n: u64) -> bool {
+    area.w >= 5u32 && area.h.to_u64() >= 2u64 * (n - 1u64) - 1u64
+}
+
+/// Whether `area` holds a `cols` by `rows` tiled grid at minimum pane size.
+priv fn fits_grid(area: Rect, cols: u64, rows: u64) -> bool {
+    area.w.to_u64() >= 3u64 * cols - 1u64 && area.h.to_u64() >= 2u64 * rows - 1u64
+}
+
+/// The smaller of two cells counts.
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// The larger of two cell counts.
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+/// The smaller of two pane counts.
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

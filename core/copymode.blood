@@ -1,0 +1,212 @@
+/// Copy-mode state for `bmuxcore`: the `copy-mode` and `copy-mode-vi` cursor, scroll offset,
+/// selection anchor, and the action-driven state machine that moves them.
+///
+/// `CopyState` is mutated in place by `copy_apply`, which also reports what the caller must do
+/// next: copy an ordered `(from, to)` range, leave copy mode, or both. Rows are absolute history
+/// rows (`0 .. total_rows - 1`); `scroll_top` is the absolute row drawn at the top of the pane and
+/// every row and column is clamped so an empty history or zero-size pane can never trap.
+///
+/// The cursor always stays inside the visible view: scrolling moves both the view and the cursor,
+/// and cursor movement past either visible edge scrolls the view to follow. `MouseDragEnd1Pane`
+/// additionally parks the cursor one row inside both visible edges when the pane has more than
+/// two rows and enough history, so a drag that ran past the pane edge never ends on an edge row.
+/// Stale selection anchors are clamped to the remaining history and width after a resize, and
+/// nothing is copied when the history or the pane has no cells.
+namespace bmuxcore
+
+/// One cell in the pane's history: an absolute row and a column inside that row.
+@derive(Copy, Eq, Show)
+pub struct CopyPos {
+    pub abs_row: u64,
+    pub col: u64,
+}
+
+/// The whole copy-mode view state for one pane.
+///
+/// `anchor` is the other end of a selection while one is active; `scroll_top` is the absolute row
+/// at the top of the pane view; `exit_on_bottom` makes `scroll-down` leave copy mode once the
+/// history bottom is reached; `copy_status` is the status line text the renderer shows.
+pub struct CopyState {
+    pub active: bool,
+    pub vi: bool,
+    pub cursor: CopyPos,
+    pub anchor: Option<CopyPos>,
+    pub scroll_top: u64,
+    pub exit_on_bottom: bool,
+    pub copy_status: str,
+}
+
+/// What the caller must do after one `copy_apply`: copy the ordered selection and/or leave copy
+/// mode. Both are requests; `CopyState` has already been updated.
+pub struct CopyActionResult {
+    pub copy: Option<(CopyPos, CopyPos)>,
+    pub exit: bool,
+}
+
+/// The last valid history row, or `0` when the history is empty.
+priv fn last_row(total_rows: u64) -> u64 {
+    if total_rows == 0u64 { 0u64 } else { total_rows - 1u64 }
+}
+
+/// The last valid column, or `0` when the pane has no columns.
+priv fn last_col(cols: u64) -> u64 {
+    if cols == 0u64 { 0u64 } else { cols - 1u64 }
+}
+
+/// The largest scroll offset that still fills the view, or the last history row when the view has
+/// no rows of its own.
+priv fn max_scroll_top(total_rows: u64, view_rows: u64) -> u64 {
+    let last = last_row(total_rows)
+    if view_rows == 0u64 {
+        last
+    } else if total_rows <= view_rows {
+        0u64
+    } else {
+        total_rows - view_rows
+    }
+}
+
+/// The last history row visible below `scroll_top`, never past the end of the history.
+priv fn view_bottom(scroll_top: u64, view_rows: u64, max_row: u64) -> u64 {
+    let top = if scroll_top > max_row { max_row } else { scroll_top }
+    let span = if view_rows == 0u64 { 1u64 } else { view_rows }
+    let remaining = max_row - top
+    if span - 1u64 >= remaining { max_row } else { top + span - 1u64 }
+}
+
+/// Narrows `value` into `lo ..= hi`, collapsing to `lo` when the range itself is empty.
+priv fn clamp(value: u64, lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        lo
+    } else if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+/// The selection as an ordered range from the earlier cell to the later one, or `None`.
+priv fn selection_of(st: CopyState) -> Option<(CopyPos, CopyPos)> {
+    match st.anchor {
+        .Some(anchor) => {
+            let forward = anchor.abs_row < st.cursor.abs_row
+                || (anchor.abs_row == st.cursor.abs_row && anchor.col <= st.cursor.col)
+            if forward { .Some((anchor, st.cursor)) } else { .Some((st.cursor, anchor)) }
+        }
+        .None => .None,
+    }
+}
+
+/// Applies one copy-mode key or mouse action to `st`, clamped to the pane's history and width.
+///
+/// `count` is the repeat count for scrolling and cursor motion (`0` means one step, as tmux does
+/// for a bare key). Unknown actions leave the state untouched.
+pub fn copy_apply(mut st: CopyState, action: str, count: u32, total_rows: u64, view_rows: u64, cols: u64) -> CopyActionResult {
+    let max_row = last_row(total_rows)
+    let max_col = last_col(cols)
+    let max_top = max_scroll_top(total_rows, view_rows)
+    let step = if count == 0u32 { 1u64 } else { count.to_u64() }
+    let res = CopyActionResult { copy: .None, exit: false }
+
+    st.scroll_top = clamp(st.scroll_top, 0u64, max_top)
+    st.cursor.col = clamp(st.cursor.col, 0u64, max_col)
+    st.cursor.abs_row = clamp(st.cursor.abs_row, 0u64, max_row)
+
+    if action == "history-top" {
+        st.scroll_top = 0u64
+        st.cursor.abs_row = 0u64
+        st.cursor.col = 0u64
+    } else if action == "history-bottom" {
+        st.scroll_top = max_top
+        st.cursor.abs_row = max_row
+    } else if action == "start-of-line" {
+        st.cursor.col = 0u64
+    } else if action == "end-of-line" {
+        st.cursor.col = max_col
+    } else if action == "begin-selection" {
+        st.anchor = .Some(st.cursor)
+    } else if action == "stop-selection" {
+        st.anchor = .None
+    } else if action == "scroll-up" {
+        let delta = if step > st.scroll_top { st.scroll_top } else { step }
+        st.scroll_top = st.scroll_top - delta
+        st.cursor.abs_row = if st.cursor.abs_row < delta { 0u64 } else { st.cursor.abs_row - delta }
+    } else if action == "scroll-down" {
+        let room = max_top - st.scroll_top
+        let delta = if step > room { room } else { step }
+        st.scroll_top = st.scroll_top + delta
+        let row_room = max_row - st.cursor.abs_row
+        let row_delta = if delta > row_room { row_room } else { delta }
+        st.cursor.abs_row = st.cursor.abs_row + row_delta
+        if st.exit_on_bottom && st.scroll_top == max_top {
+            res.exit = true
+            st.anchor = .None
+            st.active = false
+        }
+    } else if action == "cursor-up" {
+        let moved = if step >= st.cursor.abs_row { 0u64 } else { st.cursor.abs_row - step }
+        st.cursor.abs_row = moved
+        if moved < st.scroll_top {
+            st.scroll_top = moved
+        }
+    } else if action == "cursor-down" {
+        let room = max_row - st.cursor.abs_row
+        let delta = if step > room { room } else { step }
+        st.cursor.abs_row = st.cursor.abs_row + delta
+        if st.cursor.abs_row > view_bottom(st.scroll_top, view_rows, max_row) {
+            let bottom = st.cursor.abs_row + 1u64
+            st.scroll_top = if view_rows == 0u64 {
+                st.cursor.abs_row
+            } else if bottom <= view_rows {
+                0u64
+            } else {
+                bottom - view_rows
+            }
+        }
+    } else if action == "cursor-left" {
+        st.cursor.col = if step >= st.cursor.col { 0u64 } else { st.cursor.col - step }
+    } else if action == "cursor-right" {
+        let room = max_col - st.cursor.col
+        let delta = if step > room { room } else { step }
+        st.cursor.col = st.cursor.col + delta
+    }
+
+    st.scroll_top = clamp(st.scroll_top, 0u64, max_top)
+    st.cursor.col = clamp(st.cursor.col, 0u64, max_col)
+    if st.anchor is .Some(anchor) {
+        st.anchor = .Some(CopyPos {
+            abs_row: clamp(anchor.abs_row, 0u64, max_row),
+            col: clamp(anchor.col, 0u64, max_col),
+        })
+    }
+    if action == "MouseDragEnd1Pane" {
+        let bottom = view_bottom(st.scroll_top, view_rows, max_row)
+        let spare = if view_rows > 2u64 { view_rows - 2u64 } else { 0u64 }
+        let cap = max_row - st.scroll_top
+        let inside_bottom = if spare >= cap { max_row } else { st.scroll_top + spare }
+        let inside_top = if st.scroll_top < max_row { st.scroll_top + 1u64 } else { max_row }
+        let interior = view_rows > 2u64 && inside_bottom >= inside_top
+        let park_lo = if interior { inside_top } else { st.scroll_top }
+        let park_hi = if interior { inside_bottom } else { bottom }
+        st.cursor.abs_row = clamp(st.cursor.abs_row, park_lo, park_hi)
+    } else {
+        st.cursor.abs_row = clamp(st.cursor.abs_row, st.scroll_top, view_bottom(st.scroll_top, view_rows, max_row))
+    }
+
+    if action == "copy-selection-no-clear" || action == "copy-pipe-and-cancel" || action == "MouseDragEnd1Pane" {
+        if total_rows > 0u64 && cols > 0u64 {
+            res.copy = selection_of(st)
+        }
+    }
+    if action == "copy-pipe-and-cancel" || action == "MouseDragEnd1Pane" || action == "cancel" {
+        st.anchor = .None
+        st.active = false
+        res.exit = true
+    }
+    if action == "cancel" {
+        st.copy_status = ""
+    }
+    res
+}

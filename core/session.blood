@@ -1,0 +1,1329 @@
+/// Session/window/pane graph for `bmuxcore`: scoped options, key tables, a marked pane, window
+/// swaps, join-pane, zoom, and tmux window flags. All state is owned in memory; nothing here
+/// touches a terminal, a client, or the environment.
+///
+/// The split tree from `core/layout.blood` is the source of truth for pane placement; each window
+/// keeps a `Pane` record beside it for title, options and copy-mode state. Option lookup walks
+/// outward `Pane -> Window -> Session -> Server -> builtin default`, and every mutating command
+/// replaces the affected window (or session) record so no pointer into a stale copy is left behind.
+namespace bmuxcore
+
+/// One pane's state record, kept beside its slot in the window's split tree.
+pub struct Pane {
+    pub id: PaneId,
+    pub index: u32,
+    pub title: str,
+    pub options: Vec<(str, str)>,
+    pub copy: CopyState,
+}
+
+/// One window: its split tree, pane records, size, layout preset, and window-level options.
+pub struct Window {
+    pub id: WindowId,
+    pub index: u32,
+    pub name: str,
+    pub area: Rect,
+    pub preset: LayoutPreset,
+    pub layout: LayoutNode,
+    pub panes: Vec<Pane>,
+    pub active_pane: PaneId,
+    pub zoomed: bool,
+    pub options: Vec<(str, str)>,
+}
+
+/// One session: its windows, the active and last window indices, and session options.
+pub struct Session {
+    pub id: SessionId,
+    pub name: str,
+    pub windows: Vec<Window>,
+    pub active_window: u32,
+    pub last_window: Option<u32>,
+    pub options: Vec<(str, str)>,
+}
+
+/// One key binding: the table and canonical key that trigger its command list.
+pub struct Binding {
+    pub table: KeyTable,
+    pub key: str,
+    pub commands: Vec<Vec<str>>,
+}
+
+/// The whole server state: sessions, server options, bindings, marked pane, and id allocators.
+pub struct Server {
+    pub sessions: Vec<Session>,
+    pub options: Vec<(str, str)>,
+    pub bindings: Vec<Binding>,
+    pub marked: Option<PaneId>,
+    pub next_session: u32,
+    pub next_window: u32,
+    pub next_pane: u32,
+}
+
+/// The default window size a fresh window opens at.
+const DEFAULT_W: u32 = 80u32
+const DEFAULT_H: u32 = 24u32
+
+/// A fresh empty server.
+pub fn Server.new() -> Server {
+    Server {
+        sessions: Vec.new<Session>(),
+        options: Vec.new<(str, str)>(),
+        bindings: Vec.new<Binding>(),
+        marked: .None,
+        next_session: 0u32,
+        next_window: 0u32,
+        next_pane: 0u32,
+    }
+}
+
+/// Creates a named session holding one window with one pane, both active.
+pub fn Server.new_session(mut s: Server, name: str) -> Result<SessionId, Error> {
+    if name.is_empty() {
+        return .Err(.InvalidCommand { detail: "session name must not be empty" })
+    }
+    for ses in s.sessions {
+        if ses.name == name {
+            return .Err(.InvalidTarget { detail: "session name is already in use" })
+        }
+    }
+    let sid = SessionId { raw: s.next_session }
+    let wid = WindowId { raw: s.next_window }
+    let pane_id = PaneId { raw: s.next_pane }
+    s.next_session += 1u32
+    s.next_window += 1u32
+    s.next_pane += 1u32
+    let pane = Pane {
+        id: pane_id.clone(),
+        index: 0u32,
+        title: "",
+        options: Vec.new<(str, str)>(),
+        copy: idle_copy(),
+    }
+    let panes = Vec.new<Pane>()
+    panes.push(pane)
+    let layout: LayoutNode = .Leaf { pane: pane_id.clone() }
+    let window = Window {
+        id: wid,
+        index: 0u32,
+        name: name.clone(),
+        area: Rect { x: 0u32, y: 0u32, w: DEFAULT_W, h: DEFAULT_H },
+        preset: .EvenHorizontal,
+        layout: layout,
+        panes: panes,
+        active_pane: pane_id,
+        zoomed: false,
+        options: Vec.new<(str, str)>(),
+    }
+    let windows = Vec.new<Window>()
+    windows.push(window)
+    let session = Session {
+        id: sid.clone(),
+        name: name.clone(),
+        windows: windows,
+        active_window: 0u32,
+        last_window: .None,
+        options: Vec.new<(str, str)>(),
+    }
+    s.sessions.push(session)
+    .Ok(sid)
+}
+
+/// The session named by `id`, or `Error.NoSuchSession`.
+pub fn Server.session(s: Server, id: SessionId) -> Result<Session, Error> {
+    match session_at(s, id) {
+        .Some((_, ses)) => .Ok(ses),
+        .None => .Err(.NoSuchSession { name: "" }),
+    }
+}
+
+/// Removes the session named by `id` from the server.
+pub fn Server.kill_session(mut s: Server, id: SessionId) -> Result<(), Error> {
+    let at = match session_index(s, id) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    s.sessions = without_session(s.sessions, at)
+    if match s.marked {
+        .Some(p) => !any_pane(s, p),
+        .None => false,
+    } {
+        s.marked = .None
+    }
+    .Ok(())
+}
+
+/// Adds a window named `name` at the next free index and makes it active.
+pub fn Server.new_window(mut s: Server, sid: SessionId, name: str) -> Result<u32, Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let index = next_window_index(ses)
+    let wid = WindowId { raw: s.next_window }
+    let pane_id = PaneId { raw: s.next_pane }
+    s.next_window += 1u32
+    s.next_pane += 1u32
+    let pane = Pane {
+        id: pane_id.clone(),
+        index: 0u32,
+        title: "",
+        options: Vec.new<(str, str)>(),
+        copy: idle_copy(),
+    }
+    let panes = Vec.new<Pane>()
+    panes.push(pane)
+    let window = Window {
+        id: wid,
+        index: index,
+        name: name.clone(),
+        area: Rect { x: 0u32, y: 0u32, w: DEFAULT_W, h: DEFAULT_H },
+        preset: .EvenHorizontal,
+        layout: .Leaf { pane: pane_id.clone() },
+        panes: panes,
+        active_pane: pane_id,
+        zoomed: false,
+        options: Vec.new<(str, str)>(),
+    }
+    let windows = ses.windows.clone()
+    windows.push(window)
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: windows,
+        active_window: index,
+        last_window: .Some(ses.active_window),
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(index)
+}
+
+/// Removes the window at `index`; the last window of a session destroys that session.
+pub fn Server.kill_window(mut s: Server, sid: SessionId, index: u32) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    if ses.windows.len() == 1u64 {
+        if ses.windows[0u64].index != index {
+            return .Err(.NoSuchWindow { index: index })
+        }
+        return s.kill_session(sid)
+    }
+    let wi = match window_position(ses, index) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: index }),
+    }
+    let windows = without_window(ses.windows, wi)
+    let active = if ses.active_window == index {
+        windows[0u64].index
+    } else {
+        ses.active_window
+    }
+    let last: Option<u32> = match ses.last_window {
+        .Some(previous) => if previous == index { Option<u32>.None } else { Option<u32>.Some(previous) },
+        .None => Option<u32>.None,
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: windows,
+        active_window: active,
+        last_window: last,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    if match s.marked {
+        .Some(p) => !any_pane(s, p),
+        .None => false,
+    } {
+        s.marked = .None
+    }
+    .Ok(())
+}
+
+/// Makes the window at `index` active and records the previous active index as the last window.
+pub fn Server.select_window(mut s: Server, sid: SessionId, index: u32) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    if window_position(ses, index).is_none() {
+        return .Err(.NoSuchWindow { index: index })
+    }
+    if ses.active_window == index {
+        return .Ok(())
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: ses.windows.clone(),
+        active_window: index,
+        last_window: .Some(ses.active_window),
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(())
+}
+
+/// Swaps the windows at `index` and `target`, keeping the active and last windows on their own
+/// content while their indices move with them.
+pub fn Server.swap_window(mut s: Server, sid: SessionId, index: u32, target: u32) -> Result<(), Error> {
+    if index == target {
+        return .Ok(())
+    }
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let a = match window_position(ses, index) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: index }),
+    }
+    let b = match window_position(ses, target) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: target }),
+    }
+    let first = ses.windows[a].clone()
+    let second = ses.windows[b].clone()
+    let moved_first = Window {
+        id: first.id.clone(),
+        index: target,
+        name: first.name.clone(),
+        area: first.area.clone(),
+        preset: first.preset.clone(),
+        layout: first.layout.clone(),
+        panes: first.panes.clone(),
+        active_pane: first.active_pane.clone(),
+        zoomed: first.zoomed,
+        options: first.options.clone(),
+    }
+    let moved_second = Window {
+        id: second.id.clone(),
+        index: index,
+        name: second.name.clone(),
+        area: second.area.clone(),
+        preset: second.preset.clone(),
+        layout: second.layout.clone(),
+        panes: second.panes.clone(),
+        active_pane: second.active_pane.clone(),
+        zoomed: second.zoomed,
+        options: second.options.clone(),
+    }
+    let windows = replace_two(ses.windows, a, moved_first, b, moved_second)
+    let active = relocated(ses.active_window, index, target)
+    let last: Option<u32> = match ses.last_window {
+        .Some(previous) => Option<u32>.Some(relocated(previous, index, target)),
+        .None => Option<u32>.None,
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: windows,
+        active_window: active,
+        last_window: last,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(())
+}
+
+/// The tmux window flag string: `*` active, `-` last, `Z` zoomed, `#` marked pane inside.
+pub fn Server.window_flags(s: Server, sid: SessionId, index: u32) -> Result<str, Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, index) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: index }),
+    }
+    let w = ses.windows[wi].clone()
+    let out = std.text.with_capacity(4u64)
+    if ses.active_window == index { out.push("*") }
+    match ses.last_window {
+        .Some(previous) => if previous == index { out.push("-") },
+        .None => (),
+    }
+    if w.zoomed { out.push("Z") }
+    match s.marked {
+        .Some(marked) => if pane_here(w, marked) { out.push("#") },
+        .None => (),
+    }
+    .Ok(out)
+}
+
+/// Splits `target` in the window and makes the new pane active.
+pub fn Server.split_pane_in(mut s: Server, sid: SessionId, win: u32, target: PaneId, axis: SplitAxis) -> Result<PaneId, Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    if find_pane(w, target.raw).is_none() {
+        return .Err(.InvalidTarget { detail: "pane to split is not in the window" })
+    }
+    let fresh = PaneId { raw: s.next_pane }
+    let layout = match split_pane_at(w.layout, w.area, target.clone(), fresh.clone(), axis.clone()) {
+        .Ok(node) => node,
+        .Err(e) => return .Err(e),
+    }
+    s.next_pane += 1u32
+    let pane = Pane {
+        id: fresh.clone(),
+        index: next_pane_index(w),
+        title: "",
+        options: Vec.new<(str, str)>(),
+        copy: idle_copy(),
+    }
+    let panes = w.panes.clone()
+    panes.push(pane)
+    let grown = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: layout,
+        panes: panes,
+        active_pane: fresh.clone(),
+        zoomed: w.zoomed,
+        options: w.options.clone(),
+    }
+    let fresh_window = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, grown),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh_window)
+    .Ok(fresh)
+}
+
+/// Removes a pane; its last pane closes the window, and the last window destroys the session.
+pub fn Server.kill_pane_in(mut s: Server, sid: SessionId, win: u32, pane: PaneId) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let pi = match find_pane(w, pane.raw) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchPane { id: pane.raw }),
+    }
+    if w.panes.len() == 1u64 {
+        return s.kill_window(sid, win)
+    }
+    let panes = without_pane(w.panes, pi)
+    let layout = match remove_pane(w.layout, pane.clone()) {
+        .Some(node) => node,
+        .None => return .Err(.InvalidTarget { detail: "pane is not in the window layout" }),
+    }
+    let active = if w.active_pane.raw == pane.raw {
+        window_ids(w)[0u64].clone()
+    } else {
+        w.active_pane.clone()
+    }
+    let shrunk = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: layout,
+        panes: panes,
+        active_pane: active,
+        zoomed: w.zoomed,
+        options: w.options.clone(),
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, shrunk),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    if match s.marked {
+        .Some(p) => !any_pane(s, p),
+        .None => false,
+    } {
+        s.marked = .None
+    }
+    .Ok(())
+}
+
+/// Toggles zoom on the window and selects `pane` as its active pane.
+pub fn Server.zoom_pane(mut s: Server, sid: SessionId, win: u32, pane: PaneId) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    if find_pane(w, pane.raw).is_none() {
+        return .Err(.NoSuchPane { id: pane.raw })
+    }
+    let zoomed = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: w.layout.clone(),
+        panes: w.panes.clone(),
+        active_pane: pane.clone(),
+        zoomed: !w.zoomed,
+        options: w.options.clone(),
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, zoomed),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(())
+}
+
+/// Moves `pane` out of window `src` into window `dst`, retiling the destination with its preset.
+pub fn Server.join_pane(mut s: Server, sid: SessionId, src: u32, pane: PaneId, dst: u32) -> Result<(), Error> {
+    if src == dst {
+        return .Err(.InvalidTarget { detail: "source and destination window are the same" })
+    }
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let si = match window_position(ses, src) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: src }),
+    }
+    let di = match window_position(ses, dst) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: dst }),
+    }
+    let source = ses.windows[si].clone()
+    let target = ses.windows[di].clone()
+    let pi = match find_pane(source, pane.raw) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchPane { id: pane.raw }),
+    }
+    let record = source.panes[pi].clone()
+    let source_panes = without_pane(source.panes, pi)
+    let source_layout = remove_pane(source.layout, pane.clone())
+    let close_source = source_panes.is_empty() || source_layout.is_none()
+    // Precompute the retiled destination before changing anything.
+    let moved = Pane {
+        id: record.id.clone(),
+        index: next_pane_index(target),
+        title: record.title.clone(),
+        options: record.options.clone(),
+        copy: record.copy.clone(),
+    }
+    let joined_panes = target.panes.clone()
+    joined_panes.push(moved.clone())
+    let joined_ids = window_ids_of(joined_panes)
+    let joined_layout = match apply_preset(joined_ids, target.preset.clone(), target.area.clone()) {
+        .Some(node) => node,
+        .None => return .Err(.LimitExceeded { detail: "destination window is too small" }),
+    }
+    let joined = Window {
+        id: target.id.clone(),
+        index: target.index,
+        name: target.name.clone(),
+        area: target.area.clone(),
+        preset: target.preset.clone(),
+        layout: joined_layout,
+        panes: joined_panes,
+        active_pane: moved.id.clone(),
+        zoomed: false,
+        options: target.options.clone(),
+    }
+    let kept_source: Option<Window> = match source_layout {
+        .Some(node) => {
+            let rebuilt = Window {
+                id: source.id.clone(),
+                index: source.index,
+                name: source.name.clone(),
+                area: source.area.clone(),
+                preset: source.preset.clone(),
+                layout: node,
+                panes: source_panes.clone(),
+                active_pane: window_ids(Window {
+                    id: source.id.clone(),
+                    index: source.index,
+                    name: source.name.clone(),
+                    area: source.area.clone(),
+                    preset: source.preset.clone(),
+                    layout: source.layout.clone(),
+                    panes: source_panes.clone(),
+                    active_pane: source.active_pane.clone(),
+                    zoomed: false,
+                    options: source.options.clone(),
+                })[0u64].clone(),
+                zoomed: source.zoomed,
+                options: source.options.clone(),
+            }
+            Option<Window>.Some(rebuilt)
+        },
+        .None => Option<Window>.None,
+    }
+    let windows = Vec.new<Window>()
+    for i in 0u64..ses.windows.len() {
+        if i == si {
+            match kept_source {
+                .Some(rebuilt) => if !close_source { windows.push(rebuilt.clone()) },
+                .None => (),
+            }
+        } else if i == di {
+            windows.push(joined.clone())
+        } else {
+            windows.push(ses.windows[i].clone())
+        }
+    }
+    let last: Option<u32> = match ses.last_window {
+        .Some(previous) => if close_source && previous == src { Option<u32>.None } else { Option<u32>.Some(previous) },
+        .None => Option<u32>.None,
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: windows,
+        active_window: dst,
+        last_window: last,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(())
+}
+
+/// Applies one layout preset to a window's current panes.
+pub fn Server.select_layout(mut s: Server, sid: SessionId, win: u32, preset: LayoutPreset) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let ids = window_ids(w)
+    let layout = match apply_preset(ids, preset.clone(), w.area.clone()) {
+        .Some(node) => node,
+        .None => return .Err(.LimitExceeded { detail: "window is too small for that layout" }),
+    }
+    let shaped = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: preset.clone(),
+        layout: layout,
+        panes: w.panes.clone(),
+        active_pane: w.active_pane.clone(),
+        zoomed: w.zoomed,
+        options: w.options.clone(),
+    }
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, shaped),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(())
+}
+
+/// Every pane rect of the window, in tree order.
+pub fn Server.window_rects(s: Server, sid: SessionId, win: u32) -> Result<Vec<(PaneId, Rect)>, Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    .Ok(compute_rects(w.layout, w.area))
+}
+
+/// Sets a server-scope option, replacing an earlier value of the same name.
+pub fn Server.set_server_option(mut s: Server, name: str, value: str) {
+    s.options = pair_set(s.options, name, value)
+}
+
+/// Sets a session-scope option.
+pub fn Server.set_session_option(mut s: Server, sid: SessionId, name: str, value: str) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let fresh = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: ses.windows.clone(),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: pair_set(ses.options, name, value),
+    }
+    store_session(mut s, at, fresh)
+    .Ok(())
+}
+
+/// Sets a window-scope option.
+pub fn Server.set_window_option(mut s: Server, sid: SessionId, win: u32, name: str, value: str) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let fresh = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: w.layout.clone(),
+        panes: w.panes.clone(),
+        active_pane: w.active_pane.clone(),
+        zoomed: w.zoomed,
+        options: pair_set(w.options, name, value),
+    }
+    let updated = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, fresh),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, updated)
+    .Ok(())
+}
+
+/// Sets a pane-scope option.
+pub fn Server.set_pane_option(mut s: Server, sid: SessionId, win: u32, pane: PaneId, name: str, value: str) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let pi = match find_pane(w, pane.raw) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchPane { id: pane.raw }),
+    }
+    let record = w.panes[pi].clone()
+    let saved = Pane {
+        id: record.id.clone(),
+        index: record.index,
+        title: record.title.clone(),
+        options: pair_set(record.options, name, value),
+        copy: record.copy.clone(),
+    }
+    let fresh = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: w.layout.clone(),
+        panes: with_pane(w.panes, pi, saved),
+        active_pane: w.active_pane.clone(),
+        zoomed: w.zoomed,
+        options: w.options.clone(),
+    }
+    let updated = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, fresh),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, updated)
+    .Ok(())
+}
+
+/// Resolves an option at `Pane -> Window -> Session -> Server -> builtin default`.
+pub fn Server.option(s: Server, sid: SessionId, win: u32, pane: Option<PaneId>, name: str) -> Result<str, Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let pi: Option<u64> = match pane {
+        .Some(id) => match find_pane(w, id.raw) {
+            .Some(i) => Option<u64>.Some(i),
+            .None => return .Err(.NoSuchPane { id: id.raw }),
+        },
+        .None => Option<u64>.None,
+    }
+    match pi {
+        .Some(i) => match pair_lookup(w.panes[i].options.view_of(), name) {
+            .Some(value) => return .Ok(value),
+            .None => (),
+        },
+        .None => (),
+    }
+    match pair_lookup(w.options.view_of(), name) {
+        .Some(value) => return .Ok(value),
+        .None => (),
+    }
+    match pair_lookup(ses.options.view_of(), name) {
+        .Some(value) => return .Ok(value),
+        .None => (),
+    }
+    match pair_lookup(s.options.view_of(), name) {
+        .Some(value) => return .Ok(value),
+        .None => (),
+    }
+    match builtin_option(name) {
+        .Some(value) => .Ok(value),
+        .None => .Err(.InvalidCommand { detail: "unknown option" }),
+    }
+}
+
+/// Marks one pane across the server.
+pub fn Server.mark_pane(mut s: Server, pane: PaneId) {
+    s.marked = .Some(pane.clone())
+}
+
+/// Clears the marked pane.
+pub fn Server.unmark_pane(mut s: Server) {
+    s.marked = .None
+}
+
+/// The currently marked pane, if any.
+pub fn Server.marked_pane(s: Server) -> Option<PaneId> {
+    s.marked.clone()
+}
+
+/// Binds `key` in `table` to `commands`, replacing an existing binding for the same table and key.
+pub fn Server.bind_key(mut s: Server, table: KeyTable, key: str, commands: Vec<Vec<str>>) -> Result<(), Error> {
+    let canonical = match normalize_key_name(key) {
+        .Ok(name) => name,
+        .Err(e) => return .Err(e),
+    }
+    let kept = Vec.new<Binding>()
+    let replaced = false
+    for bound in s.bindings {
+        if same_table(bound.table.clone(), table.clone()) && bound.key == canonical {
+            kept.push(Binding {
+                table: table.clone(),
+                key: canonical.clone(),
+                commands: commands.clone(),
+            })
+            replaced = true
+        } else {
+            kept.push(bound.clone())
+        }
+    }
+    if !replaced {
+        kept.push(Binding {
+            table: table.clone(),
+            key: canonical.clone(),
+            commands: commands.clone(),
+        })
+    }
+    s.bindings = kept
+    .Ok(())
+}
+
+/// Removes the binding for `key` in `table`.
+pub fn Server.unbind_key(mut s: Server, table: KeyTable, key: str) -> Result<(), Error> {
+    let canonical = match normalize_key_name(key) {
+        .Ok(name) => name,
+        .Err(_) => return .Ok(()),
+    }
+    let kept = Vec.new<Binding>()
+    for bound in s.bindings {
+        if same_table(bound.table.clone(), table.clone()) && bound.key == canonical {
+            ()
+        } else {
+            kept.push(bound.clone())
+        }
+    }
+    s.bindings = kept
+    .Ok(())
+}
+
+/// The first command's argv for the binding of `key` in `table`, if bound.
+pub fn Server.binding(s: Server, table: KeyTable, key: str) -> Option<Vec<str>> {
+    let canonical = match normalize_key_name(key) {
+        .Ok(name) => name,
+        .Err(_) => return .None,
+    }
+    for bound in s.bindings {
+        if same_table(bound.table.clone(), table.clone()) && bound.key == canonical {
+            if bound.commands.is_empty() {
+                return .Some(Vec.new<str>())
+            }
+            return .Some(bound.commands[0u64].clone())
+        }
+    }
+    .None
+}
+
+/// Enters copy mode on the pane with the requested vi or emacs key table.
+pub fn Server.enter_copy_mode(mut s: Server, sid: SessionId, win: u32, pane: PaneId, vi: bool) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let pi = match find_pane(w, pane.raw) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchPane { id: pane.raw }),
+    }
+    let record = w.panes[pi].clone()
+    let copy = CopyState {
+        active: true,
+        vi: vi,
+        cursor: record.copy.cursor,
+        anchor: .None,
+        scroll_top: record.copy.scroll_top,
+        exit_on_bottom: false,
+        copy_status: "copy-mode",
+    }
+    let entered = Pane {
+        id: record.id.clone(),
+        index: record.index,
+        title: record.title.clone(),
+        options: record.options.clone(),
+        copy: copy,
+    }
+    let fresh = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: w.layout.clone(),
+        panes: with_pane(w.panes, pi, entered),
+        active_pane: pane.clone(),
+        zoomed: w.zoomed,
+        options: w.options.clone(),
+    }
+    let updated = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, fresh),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, updated)
+    .Ok(())
+}
+
+/// Leaves copy mode, keeping the cursor where the user left it.
+pub fn Server.leave_copy_mode(mut s: Server, sid: SessionId, win: u32, pane: PaneId) -> Result<(), Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let pi = match find_pane(w, pane.raw) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchPane { id: pane.raw }),
+    }
+    let record = w.panes[pi].clone()
+    let copy = CopyState {
+        active: false,
+        vi: record.copy.vi,
+        cursor: record.copy.cursor,
+        anchor: .None,
+        scroll_top: record.copy.scroll_top,
+        exit_on_bottom: false,
+        copy_status: "",
+    }
+    let left = Pane {
+        id: record.id.clone(),
+        index: record.index,
+        title: record.title.clone(),
+        options: record.options.clone(),
+        copy: copy,
+    }
+    let fresh = Window {
+        id: w.id.clone(),
+        index: w.index,
+        name: w.name.clone(),
+        area: w.area.clone(),
+        preset: w.preset.clone(),
+        layout: w.layout.clone(),
+        panes: with_pane(w.panes, pi, left),
+        active_pane: w.active_pane.clone(),
+        zoomed: w.zoomed,
+        options: w.options.clone(),
+    }
+    let updated = Session {
+        id: ses.id.clone(),
+        name: ses.name.clone(),
+        windows: with_window(ses.windows, wi, fresh),
+        active_window: ses.active_window,
+        last_window: ses.last_window,
+        options: ses.options.clone(),
+    }
+    store_session(mut s, at, updated)
+    .Ok(())
+}
+
+/// Assembles the format context for a window's active pane.
+pub fn Server.format_context(s: Server, sid: SessionId, win: u32) -> Result<FormatContext, Error> {
+    let at = match session_index(s, sid) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchSession { name: "" }),
+    }
+    let ses = s.sessions[at].clone()
+    let wi = match window_position(ses, win) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchWindow { index: win }),
+    }
+    let w = ses.windows[wi].clone()
+    let pi = match find_pane(w, w.active_pane.raw) {
+        .Some(i) => i,
+        .None => return .Err(.NoSuchPane { id: w.active_pane.raw }),
+    }
+    let record = w.panes[pi].clone()
+    let rect = match rect_for(compute_rects(w.layout, w.area), w.active_pane.raw) {
+        .Some(r) => r,
+        .None => Rect { x: 0u32, y: 0u32, w: 0u32, h: 0u32 },
+    }
+    let flags = match s.window_flags(sid, win) {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    let user = Vec.new<(str, str)>()
+    for pair in record.options.view_of() {
+        if pair.0.starts_with("@") { user.push((pair.0.clone(), pair.1.clone())) }
+    }
+    for pair in w.options.view_of() {
+        if pair.0.starts_with("@") { user = pair_set(user, pair.0, pair.1) }
+    }
+    for pair in ses.options.view_of() {
+        if pair.0.starts_with("@") { user = pair_set(user, pair.0, pair.1) }
+    }
+    for pair in s.options.view_of() {
+        if pair.0.starts_with("@") { user = pair_set(user, pair.0, pair.1) }
+    }
+    .Ok(FormatContext {
+        session_name: ses.name.clone(),
+        window_index: w.index,
+        window_name: w.name.clone(),
+        window_flags: flags,
+        pane_index: record.index,
+        pane_id: record.id.raw,
+        pane_tty: "",
+        pane_title: record.title.clone(),
+        pane_height: rect.h,
+        pane_width: rect.w,
+        pane_mode: if record.copy.active { "copy-mode" } else { "" },
+        copy_cursor_y: record.copy.cursor.abs_row.to_u32(),
+        selection_present: record.copy.anchor.is_some(),
+        window_bigger: false,
+        window_offset_x: 0u32,
+        window_offset_y: 0u32,
+        host_name: "",
+        utc_offset_s: 0i64,
+        user_opts: user,
+    })
+}
+
+/// The builtin default for a documented option name, or `Option.None` when it has none.
+pub fn builtin_option(name: str) -> Option<str> {
+    if name == "prefix" { return .Some("C-b") }
+    if name == "history-limit" { return .Some("50000") }
+    if name == "mouse" { return .Some("on") }
+    if name == "status" { return .Some("on") }
+    if name == "status-interval" { return .Some("60") }
+    if name == "escape-time" { return .Some("0") }
+    .None
+}
+
+/// A pane copy state that is not in copy mode.
+priv fn idle_copy() -> CopyState {
+    CopyState {
+        active: false,
+        vi: false,
+        cursor: CopyPos { abs_row: 0u64, col: 0u64 },
+        anchor: .None,
+        scroll_top: 0u64,
+        exit_on_bottom: false,
+        copy_status: "",
+    }
+}
+
+/// Index of the session whose id is `id`.
+priv fn session_index(s: Server, id: SessionId) -> Option<u64> {
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].id.raw == id.raw {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The session and its position for `id`.
+priv fn session_at(s: Server, id: SessionId) -> Option<(u64, Session)> {
+    match session_index(s, id) {
+        .Some(i) => .Some((i, s.sessions[i].clone())),
+        .None => .None,
+    }
+}
+
+/// Position of the window at `index` inside `ses`.
+priv fn window_position(ses: Session, index: u32) -> Option<u64> {
+    for i in 0u64..ses.windows.len() {
+        if ses.windows[i].index == index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Position of the pane whose id is `id` inside `w`.
+priv fn find_pane(w: Window, id: u32) -> Option<u64> {
+    for i in 0u64..w.panes.len() {
+        if w.panes[i].id.raw == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `pane` sits in this window.
+priv fn pane_here(w: Window, pane: PaneId) -> bool {
+    find_pane(w, pane.raw).is_some()
+}
+
+/// Whether the pane is anywhere in the server's sessions.
+priv fn any_pane(s: Server, pane: PaneId) -> bool {
+    for ses in s.sessions {
+        for w in ses.windows {
+            if pane_here(w, pane.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Replaces one session record by position.
+priv fn store_session(mut s: Server, at: u64, ses: Session) {
+    let out = Vec.new<Session>()
+    for i in 0u64..s.sessions.len() {
+        out.push(if i == at { ses.clone() } else { s.sessions[i].clone() })
+    }
+    s.sessions = out
+}
+
+/// `sessions` without the record at `at`.
+priv fn without_session(sessions: Vec<Session>, at: u64) -> Vec<Session> {
+    let out = Vec.new<Session>()
+    for i in 0u64..sessions.len() {
+        if i != at { out.push(sessions[i].clone()) }
+    }
+    out
+}
+
+/// `windows` with `w` at position `at`.
+priv fn with_window(windows: Vec<Window>, at: u64, w: Window) -> Vec<Window> {
+    let out = Vec.new<Window>()
+    for i in 0u64..windows.len() {
+        out.push(if i == at { w.clone() } else { windows[i].clone() })
+    }
+    out
+}
+
+/// `windows` without the record at `at`.
+priv fn without_window(windows: Vec<Window>, at: u64) -> Vec<Window> {
+    let out = Vec.new<Window>()
+    for i in 0u64..windows.len() {
+        if i != at { out.push(windows[i].clone()) }
+    }
+    out
+}
+
+/// `panes` with `p` at position `at`.
+priv fn with_pane(panes: Vec<Pane>, at: u64, p: Pane) -> Vec<Pane> {
+    let out = Vec.new<Pane>()
+    for i in 0u64..panes.len() {
+        out.push(if i == at { p.clone() } else { panes[i].clone() })
+    }
+    out
+}
+
+/// `panes` without the record at `at`.
+priv fn without_pane(panes: Vec<Pane>, at: u64) -> Vec<Pane> {
+    let out = Vec.new<Pane>()
+    for i in 0u64..panes.len() {
+        if i != at { out.push(panes[i].clone()) }
+    }
+    out
+}
+
+/// `windows` with the records at `a` and `b` replaced.
+priv fn replace_two(windows: Vec<Window>, a: u64, first: Window, b: u64, second: Window) -> Vec<Window> {
+    let out = Vec.new<Window>()
+    for i in 0u64..windows.len() {
+        if i == a {
+            out.push(first.clone())
+        } else if i == b {
+            out.push(second.clone())
+        } else {
+            out.push(windows[i].clone())
+        }
+    }
+    out
+}
+
+/// The pane ids of a window's split tree, in visual order.
+priv fn window_ids(w: Window) -> Vec<PaneId> {
+    let out = Vec.new<PaneId>()
+    for pair in compute_rects(w.layout, w.area) {
+        out.push(pair.0.clone())
+    }
+    out
+}
+
+/// The rect of the pane whose id is `raw`, if it is laid out.
+priv fn rect_for(rects: Vec<(PaneId, Rect)>, raw: u32) -> Option<Rect> {
+    for pair in rects {
+        if pair.0.raw == raw {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// The next free pane index inside a window.
+priv fn next_pane_index(w: Window) -> u32 {
+    let max = 0u32
+    for pane in w.panes {
+        if pane.index >= max { max = pane.index + 1u32 }
+    }
+    max
+}
+
+/// The next free window index inside a session.
+priv fn next_window_index(ses: Session) -> u32 {
+    let max = 0u32
+    for w in ses.windows {
+        if w.index >= max { max = w.index + 1u32 }
+    }
+    max
+}
+
+/// The index a window moves to when `index` and `target` swap.
+priv fn relocated(index: u32, a: u32, b: u32) -> u32 {
+    if index == a {
+        b
+    } else if index == b {
+        a
+    } else {
+        index
+    }
+}
+
+/// Whether two key tables are the same table.
+priv fn same_table(a: KeyTable, b: KeyTable) -> bool {
+    if a is .Root { return b is .Root }
+    if a is .Prefix { return b is .Prefix }
+    if a is .CopyMode { return b is .CopyMode }
+    b is .CopyModeVi
+}
+
+/// The value stored under `name` in `pairs`.
+priv fn pair_lookup(pairs: [(str, str)], name: str) -> Option<str> {
+    for pair in pairs {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// `pairs` with `name` set to `value`, replacing an existing entry in place.
+priv fn pair_set(pairs: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let found = false
+    for pair in pairs {
+        if pair.0 == name {
+            out.push((name.clone(), value.clone()))
+            found = true
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    if !found {
+        out.push((name.clone(), value.clone()))
+    }
+    out
+}
+
+/// Pane ids of a pane-record list in record order.
+priv fn window_ids_of(panes: Vec<Pane>) -> Vec<PaneId> {
+    let ids = Vec.new<PaneId>()
+    for pane in panes {
+        ids.push(pane.id.clone())
+    }
+    ids
+}

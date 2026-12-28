@@ -1,0 +1,105 @@
+/// Shared `bmuxcore` vocabulary: cell geometry, arena ids, split and option nouns, colors, and the
+/// package error. Frozen by the plan; later cards extend the module, never these types.
+namespace bmuxcore
+
+/// A whole-cell rectangle whose origin is the top-left corner (`x .. x + w`, `y .. y + h`).
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Opaque server-side session number.
+pub struct SessionId {
+    pub raw: u32,
+}
+
+/// Opaque window number, unique within one session.
+pub struct WindowId {
+    pub raw: u32,
+}
+
+/// Opaque pane number, unique within one server.
+pub struct PaneId {
+    pub raw: u32,
+}
+
+/// Opaque attached-client number, unique within one server.
+pub struct ClientId {
+    pub raw: u32,
+}
+
+/// A directional move between adjacent panes.
+pub enum Direction {
+    Left
+    Right
+    Up
+    Down
+}
+
+/// Which way a split divides a pane's rectangle.
+pub enum SplitAxis {
+    Horizontal
+    Vertical
+}
+
+/// The tmux layout presets `select-layout` accepts.
+pub enum LayoutPreset {
+    EvenHorizontal
+    EvenVertical
+    MainHorizontal
+    MainVertical
+    Tiled
+}
+
+/// Where an option setting is stored; lookup falls back outward to the server.
+pub enum OptionScope {
+    Server
+    Session
+    Window
+    Pane
+}
+
+/// How much of a pane's passthrough sequences reach the outer terminal.
+pub enum PassthroughMode {
+    Off
+    On
+    All
+}
+
+/// One tmux key table.
+pub enum KeyTable {
+    Root
+    Prefix
+    CopyMode
+    CopyModeVi
+}
+
+/// A color by tag: `1` a 256-palette index, `3` 24-bit RGB; `r`, `g`, `b` hold the channels.
+pub struct Color {
+    pub kind: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// One resolved cell style.
+pub struct StyleSpec {
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+    pub reverse: bool,
+}
+
+/// Every failure `bmuxcore` raises. `detail` is user-facing text, never a panic message.
+pub enum Error {
+    InvalidTarget { detail: str }
+    InvalidCommand { detail: str }
+    ParseError { line: u64, detail: str }
+    NoSuchSession { name: str }
+    NoSuchWindow { index: u32 }
+    NoSuchPane { id: u32 }
+    ProtocolError { detail: str }
+    LimitExceeded { detail: str }
+}

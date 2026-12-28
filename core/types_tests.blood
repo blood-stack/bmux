@@ -1,0 +1,68 @@
+/// Unit tests for `bmuxcore`'s shared types: constructors and the equality facts later cards rely on.
+namespace bmuxcore
+
+test "Rect keeps the origin and size it was built with" {
+    let r: Rect = Rect { x: 3u32, y: 4u32, w: 80u32, h: 24u32 }
+    assert r.x == 3u32
+    assert r.y == 4u32
+    assert r.w == 80u32
+    assert r.h == 24u32
+}
+
+test "Rects built from the same numbers agree and a wider one differs" {
+    let a: Rect = Rect { x: 10u32, y: 20u32, w: 30u32, h: 5u32 }
+    let b: Rect = Rect { x: 10u32, y: 20u32, w: 30u32, h: 5u32 }
+    let c: Rect = Rect { x: 10u32, y: 20u32, w: 31u32, h: 5u32 }
+    assert a.x == b.x
+    assert a.y == b.y
+    assert a.w == b.w
+    assert a.h == b.h
+    assert a.w != c.w
+}
+
+test "Session, window, pane and client ids each wrap one raw number" {
+    let session: SessionId = SessionId { raw: 1u32 }
+    let window: WindowId = WindowId { raw: 2u32 }
+    let pane: PaneId = PaneId { raw: 3u32 }
+    let client: ClientId = ClientId { raw: 4u32 }
+    assert session.raw == 1u32
+    assert window.raw == 2u32
+    assert pane.raw == 3u32
+    assert client.raw == 4u32
+}
+
+test "Direction, SplitAxis and LayoutPreset name their variants" {
+    let left: Direction = .Left
+    let down: Direction = .Down
+    let horizontal: SplitAxis = .Horizontal
+    let main_vertical: LayoutPreset = .MainVertical
+    assert left is .Left
+    assert !(left is .Down)
+    assert down is .Down
+    assert horizontal is .Horizontal
+    assert main_vertical is .MainVertical
+}
+
+test "OptionScope, PassthroughMode and KeyTable name their variants" {
+    let pane_scope: OptionScope = .Pane
+    let all: PassthroughMode = .All
+    let vi: KeyTable = .CopyModeVi
+    assert pane_scope is .Pane
+    assert all is .All
+    assert vi is .CopyModeVi
+}
+
+test "Color, StyleSpec and Error keep the data they were built with" {
+    let foreground: Color = Color { kind: 1u8, r: 255u8, g: 81u8, b: 0u8 }
+    let background: Color = Color { kind: 3u8, r: 35u8, g: 35u8, b: 35u8 }
+    let style: StyleSpec = StyleSpec { fg: foreground, bg: background, bold: false, reverse: true }
+    let failure: Error = .ParseError { line: 7u64, detail: "unterminated quote" }
+    assert style.fg.r == 255u8
+    assert style.bg.kind == 3u8
+    assert !style.bold
+    assert style.reverse
+    if failure is .ParseError { line, detail } {
+        assert line == 7u64
+        assert detail == "unterminated quote"
+    }
+}

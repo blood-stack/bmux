@@ -1,0 +1,718 @@
+/// Kitty graphics mux: scans pane output for Kitty APC commands and tmux DCS passthrough,
+/// remaps each pane-local image id to a client-wide outer id, clips placements to the pane
+/// rectangle with a saved/restored cursor, and emits hide/free cleanup on pane lifecycle changes.
+///
+/// Ordinary bytes stay in `vt_bytes` so the pane's emulator sees exactly what the child wrote.
+/// Graphics grammar is delegated to `vt.kitty_parse_command`; only the image id, placement
+/// position, and clipped cell size are rewritten. Partial escape state and multi-chunk uploads are
+/// tracked per pane, so two panes can interleave bytes mid-sequence without corrupting each other,
+/// and every held buffer is bounded by the 32 MiB Kitty chunk limit.
+namespace bmuxcore
+
+/// The two byte streams one pane feed produces: ordinary terminal bytes and outer graphics bytes.
+pub struct MuxOutput {
+    pub vt_bytes: std.bytes.Bytes,
+    pub outer_bytes: std.bytes.Bytes,
+}
+
+/// The Kitty protocol's per-chunk and reassembly limit, 32 MiB.
+pub const MAX_KITTY_BYTES: u64 = 33554432u64
+
+/// One pane-local image key: `local` is the `i=` value the child application used.
+@derive(Copy, Eq, Hash)
+priv struct ImageKey {
+    priv pane: u32,
+    priv local: u32,
+}
+
+/// The placement keys a `a=p` or `a=T` command carried, kept so a replay preserves them.
+@derive(Copy)
+priv struct PlaceSpec {
+    priv row: u32,
+    priv col: u32,
+    priv cols: u32,
+    priv rows: u32,
+    priv p: Option<u32>,
+    priv cflag: Option<u32>,
+    priv quiet: Option<u32>,
+}
+
+/// The last placement bmux saw for one image, kept so a resize or re-show can replay it.
+@derive(Copy)
+priv struct Placement {
+    priv row: u32,
+    priv col: u32,
+    priv cols: u32,
+    priv rows: u32,
+    priv shown: bool,
+    priv p: Option<u32>,
+    priv cflag: Option<u32>,
+    priv quiet: Option<u32>,
+}
+
+/// A multi-chunk (`m=1 .. m=0`) upload in progress for one pane.
+priv struct ChunkState {
+    priv bytes: std.bytes.Bytes,
+    priv failed: bool,
+    priv place: Option<PlaceSpec>,
+    priv outer: u32,
+    priv key: ImageKey,
+}
+
+/// Per-client Kitty image mapping, retained placement metadata, and per-pane scanner state.
+pub struct KittyMux {
+    priv ids: Map<ImageKey, u32>,
+    priv placements: Map<ImageKey, Placement>,
+    priv pending: Map<u32, std.bytes.Bytes>,
+    priv chunks: Map<u32, ChunkState>,
+    priv next_outer: u32,
+}
+
+priv const ESC: u8 = 0x1bu8
+priv const BEL: u8 = 0x07u8
+priv const BACKSLASH: u8 = 0x5cu8
+priv const UNDERSCORE: u8 = 0x5fu8
+priv const G: u8 = 0x47u8
+priv const P: u8 = 0x50u8
+priv const BRACKET: u8 = 0x5du8
+priv const SEMICOLON: u8 = 0x3bu8
+priv const EQUALS: u8 = 0x3du8
+
+pub fn KittyMux.new() -> KittyMux {
+    KittyMux {
+        ids: Map.new<ImageKey, u32>(),
+        placements: Map.new<ImageKey, Placement>(),
+        pending: Map.new<u32, std.bytes.Bytes>(),
+        chunks: Map.new<u32, ChunkState>(),
+        next_outer: 1u32,
+    }
+}
+
+pub fn KittyMux.feed_pane_bytes(mut mx: KittyMux, pane: PaneId, rect: Rect, cursor_row: u32, cursor_col: u32, visible: bool, passthrough: PassthroughMode, bytes: [u8]) -> MuxOutput {
+    let pending = mx.pending.remove(pane.raw) ?? std.bytes.Bytes.new()
+    let vt_bytes = std.bytes.Bytes.new()
+    let outer = std.bytes.Bytes.new()
+    scan(mut mx, mut pending, pane, rect, cursor_row, cursor_col, visible, passthrough, bytes, mut vt_bytes, mut outer, false)
+    if pending.len() > 0u64 {
+        if pending.len() > MAX_KITTY_BYTES {
+            pending.clear()
+        } else {
+            mx.pending.insert(pane.raw, pending)
+        }
+    }
+    MuxOutput { vt_bytes: vt_bytes, outer_bytes: outer }
+}
+
+pub fn KittyMux.hide_pane(mut mx: KittyMux, pane: PaneId) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let keys = placement_keys(mx, pane.raw)
+    for k in keys {
+        match mx.placements.lookup(k) {
+            .Some(meta) => {
+                if meta.shown {
+                    write_hide(mut out, mx.ids.lookup(k) ?? 0u32)
+                    mx.placements.insert(k, hidden_meta(meta))
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn KittyMux.close_pane(mut mx: KittyMux, pane: PaneId) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let keys = id_keys(mx, pane.raw)
+    for k in keys {
+        write_free(mut out, mx.ids.lookup(k) ?? 0u32)
+        let _ = mx.ids.remove(k)
+        let _ = mx.placements.remove(k)
+    }
+    let _ = mx.pending.remove(pane.raw)
+    let _ = mx.chunks.remove(pane.raw)
+    out
+}
+
+pub fn KittyMux.remap_on_resize(mut mx: KittyMux, pane: PaneId, rect: Rect, visible: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let keys = placement_keys(mx, pane.raw)
+    for k in keys {
+        match mx.placements.lookup(k) {
+            .Some(meta) => {
+                let outer = mx.ids.lookup(k) ?? 0u32
+                if !visible || !fits_in(rect, meta.row, meta.col) {
+                    if meta.shown {
+                        write_hide(mut out, outer)
+                    }
+                    mx.placements.insert(k, hidden_meta(meta))
+                } else {
+                    write_placement(mut out, outer, rect, meta.row, meta.col, meta.cols, meta.rows, meta.p, meta.cflag, meta.quiet)
+                    mx.placements.insert(k, shown_meta(meta))
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn id_keys(mx: KittyMux, pane: u32) -> Vec<ImageKey> {
+    let out = Vec.new<ImageKey>()
+    for k in mx.ids.keys_view() {
+        if k.pane == pane {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv fn placement_keys(mx: KittyMux, pane: u32) -> Vec<ImageKey> {
+    let out = Vec.new<ImageKey>()
+    for k in mx.placements.keys_view() {
+        if k.pane == pane {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv fn hidden_meta(meta: Placement) -> Placement {
+    Placement {
+        row: meta.row,
+        col: meta.col,
+        cols: meta.cols,
+        rows: meta.rows,
+        shown: false,
+        p: meta.p,
+        cflag: meta.cflag,
+        quiet: meta.quiet,
+    }
+}
+
+priv fn shown_meta(meta: Placement) -> Placement {
+    Placement {
+        row: meta.row,
+        col: meta.col,
+        cols: meta.cols,
+        rows: meta.rows,
+        shown: true,
+        p: meta.p,
+        cflag: meta.cflag,
+        quiet: meta.quiet,
+    }
+}
+
+priv fn ensure_outer(mut mx: KittyMux, pane: u32, local: u32) -> u32 {
+    let key = ImageKey { pane: pane, local: local }
+    match mx.ids.lookup(key) {
+        .Some(outer) => outer,
+        .None => {
+            let outer = mx.next_outer
+            mx.next_outer = mx.next_outer + 1u32
+            mx.ids.insert(key, outer)
+            outer
+        },
+    }
+}
+
+/// Scans `bytes` after the pane's held prefix, routing ordinary text to `vt_bytes` (or to `outer`
+/// when the caller is unwrapping a DCS payload) and graphics to the rewriter.
+priv fn scan(mut mx: KittyMux, mut pending: std.bytes.Bytes, pane: PaneId, rect: Rect, cursor_row: u32, cursor_col: u32, visible: bool, passthrough: PassthroughMode, bytes: [u8], mut vt_bytes: std.bytes.Bytes, mut outer: std.bytes.Bytes, to_outer_text: bool) {
+    let work = std.bytes.Bytes.new()
+    work.push_bytes(pending.view_of())
+    work.push_bytes(bytes)
+    pending.clear()
+    let n = work.len()
+    let data: [u8] = work.view_of()
+    let i = 0u64
+    while i < n {
+        let esc = std.bytes.find_byte(data, i, n, ESC)
+        if esc >= n {
+            emit_text(data, i, n, mut vt_bytes, mut outer, to_outer_text)
+            i = n
+        } else {
+            emit_text(data, i, esc, mut vt_bytes, mut outer, to_outer_text)
+            i = esc
+            if i + 1u64 >= n {
+                pending.push_byte(ESC)
+                i = n
+            } else {
+                let kind = data[i + 1u64]
+                if kind == UNDERSCORE {
+                    if i + 2u64 >= n {
+                        pending.push_bytes(data[i..n])
+                        i = n
+                    } else if data[i + 2u64] == G {
+                        match find_st(data, i + 3u64, n) {
+                            .Some(j) => {
+                                let raw: [u8] = data[i + 3u64..j]
+                                handle_apc(mut mx, pane, rect, cursor_row, cursor_col, visible, raw, mut vt_bytes, mut outer)
+                                i = j + 2u64
+                            },
+                            .None => {
+                                pending.push_bytes(data[i..n])
+                                i = n
+                            },
+                        }
+                    } else {
+                        emit_text(data, i, i + 3u64, mut vt_bytes, mut outer, to_outer_text)
+                        i = i + 3u64
+                    }
+                } else if kind == P {
+                    if i + 7u64 > n {
+                        pending.push_bytes(data[i..n])
+                        i = n
+                    } else if bytes_equal(data, i + 2u64, i + 7u64, "tmux;") {
+                        match find_dcs_end(data, i + 7u64, n) {
+                            .Some(j) => {
+                                let raw_inner: [u8] = data[i + 7u64..j]
+                                if dcs_allowed(passthrough, visible) {
+                                    unwrap_dcs(mut mx, pane, rect, cursor_row, cursor_col, visible, passthrough, raw_inner, mut vt_bytes, mut outer)
+                                }
+                                i = j + 2u64
+                            },
+                            .None => {
+                                pending.push_bytes(data[i..n])
+                                i = n
+                            },
+                        }
+                    } else {
+                        emit_text(data, i, i + 3u64, mut vt_bytes, mut outer, to_outer_text)
+                        i = i + 3u64
+                    }
+                } else if kind == BRACKET {
+                    match find_osc_end(data, i + 2u64, n) {
+                        .Some((j, term)) => {
+                            if is_osc9(data, i + 2u64, j) {
+                                if dcs_allowed(passthrough, visible) {
+                                    outer.push_bytes(data[i..j + term])
+                                }
+                            } else {
+                                emit_text(data, i, j + term, mut vt_bytes, mut outer, to_outer_text)
+                            }
+                            i = j + term
+                        },
+                        .None => {
+                            pending.push_bytes(data[i..n])
+                            i = n
+                        },
+                    }
+                } else {
+                    emit_text(data, i, i + 1u64, mut vt_bytes, mut outer, to_outer_text)
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Whether `data[from..to]` equals the ASCII text `text` exactly.
+priv fn bytes_equal(data: [u8], from: u64, to: u64, text: str) -> bool {
+    let want = std.bytes.of_str(text)
+    if to - from != want.len() {
+        return false
+    }
+    let p = 0u64
+    while p < want.len() {
+        if data[from + p] != want.view_of()[p] {
+            return false
+        }
+        p = p + 1u64
+    }
+    true
+}
+
+priv fn unescape_doubled(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == ESC && i + 1u64 < raw.len() && raw[i + 1u64] == ESC {
+            out.push_byte(ESC)
+            i = i + 2u64
+        } else {
+            out.push_byte(raw[i])
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn dcs_allowed(passthrough: PassthroughMode, visible: bool) -> bool {
+    if passthrough is .All {
+        true
+    } else if passthrough is .On && visible {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn unwrap_dcs(mut mx: KittyMux, pane: PaneId, rect: Rect, cursor_row: u32, cursor_col: u32, visible: bool, passthrough: PassthroughMode, raw_inner: [u8], mut vt_bytes: std.bytes.Bytes, mut outer: std.bytes.Bytes) {
+    let un = unescape_doubled(raw_inner)
+    let sub_pending = std.bytes.Bytes.new()
+    let sub_vt = std.bytes.Bytes.new()
+    let sub_outer = std.bytes.Bytes.new()
+    scan(mut mx, mut sub_pending, pane, rect, cursor_row, cursor_col, visible, passthrough, un.view_of(), mut sub_vt, mut sub_outer, true)
+    if sub_vt.len() > 0u64 {
+        vt_bytes.push_bytes(sub_vt.view_of())
+    }
+    if sub_outer.len() > 0u64 {
+        outer.push_bytes(sub_outer.view_of())
+    }
+}
+
+priv fn handle_apc(mut mx: KittyMux, pane: PaneId, rect: Rect, cursor_row: u32, cursor_col: u32, visible: bool, raw: [u8], mut vt_bytes: std.bytes.Bytes, mut outer: std.bytes.Bytes) {
+    let n = raw.len()
+    let cmd = match vt.kitty_parse_command(raw) {
+        .Some(c) => c,
+        .None => {
+            write_raw_vt(mut vt_bytes, raw)
+            return
+        },
+    }
+    let payload_start = cmd.payload_start
+    let keys_end = if payload_start > 0u64 && payload_start <= n && raw[payload_start - 1u64] == SEMICOLON {
+        payload_start - 1u64
+    } else {
+        payload_start
+    }
+    let keys: str = std.text.from_utf8_slice(raw[0u64..keys_end]) ?? ""
+    let has_payload = payload_start > keys_end
+    let payload: [u8] = raw[payload_start..n]
+    match cmd.action {
+        .Transmit => handle_transmit(mut mx, pane, rect, visible, cmd.image_id, cmd.image_number, keys, payload, has_payload, raw, .None, mut outer, mut vt_bytes),
+        .TransmitAndDisplay => handle_transmit_display(mut mx, pane, rect, cursor_row, cursor_col, visible, cmd.image_id, cmd.cols, cmd.rows, keys, payload, has_payload, raw, mut outer, mut vt_bytes),
+        .Place => handle_place(mut mx, pane, rect, cursor_row, cursor_col, visible, cmd.image_id, cmd.cols, cmd.rows, keys, mut outer, mut vt_bytes, raw),
+        .Delete => handle_delete(mut mx, pane, cmd.image_id, cmd.delete.target is .ById, cmd.delete.free_data, keys, payload, has_payload, mut outer),
+        .Query | .Frame | .Animate | .Compose => write_raw_vt(mut vt_bytes, raw),
+    }
+}
+
+priv fn handle_transmit(mut mx: KittyMux, pane: PaneId, rect: Rect, visible: bool, image_id: u32, image_number: u32, keys: str, payload: [u8], has_payload: bool, raw: [u8], place: Option<PlaceSpec>, mut outer: std.bytes.Bytes, mut vt_bytes: std.bytes.Bytes) {
+    let more = (key_u32(keys, 109u8) ?? 0u32) > 0u32
+    match mx.chunks.remove(pane.raw) {
+        .Some(st) => {
+            if st.failed {
+                if more {
+                    mx.chunks.insert(pane.raw, st)
+                }
+                return
+            }
+            append_full(mut st.bytes, raw)
+            if st.bytes.len() > MAX_KITTY_BYTES {
+                st.bytes.clear()
+                st.failed = true
+                if more {
+                    mx.chunks.insert(pane.raw, st)
+                }
+                return
+            }
+            if more {
+                mx.chunks.insert(pane.raw, st)
+            } else {
+                outer.push_bytes(st.bytes.view_of())
+                match st.place {
+                    .Some(spec) => emit_place_spec(mut mx, st.key, rect, visible, st.outer, spec, mut outer),
+                    .None => (),
+                }
+            }
+            return
+        },
+        .None => (),
+    }
+    let local = if image_id != 0u32 { image_id } else { image_number }
+    if local == 0u32 {
+        return
+    }
+    let key_char: u8 = if image_id != 0u32 { 105u8 } else { 73u8 }
+    let outer_id = ensure_outer(mut mx, pane.raw, local)
+    let newkeys = replace_key(keys, key_char, outer_id)
+    let command = std.bytes.Bytes.new()
+    write_command(mut command, newkeys, payload, has_payload)
+    let key = ImageKey { pane: pane.raw, local: local }
+    if more {
+        let failed = command.len() > MAX_KITTY_BYTES
+        if failed {
+            command.clear()
+        }
+        mx.chunks.insert(pane.raw, ChunkState { bytes: command, failed: failed, place: place, outer: outer_id, key: key })
+    } else {
+        outer.push_bytes(command.view_of())
+        match place {
+            .Some(spec) => emit_place_spec(mut mx, key, rect, visible, outer_id, spec, mut outer),
+            .None => (),
+        }
+    }
+}
+
+priv fn handle_transmit_display(mut mx: KittyMux, pane: PaneId, rect: Rect, cursor_row: u32, cursor_col: u32, visible: bool, image_id: u32, cols: u32, rows: u32, keys: str, payload: [u8], has_payload: bool, raw: [u8], mut outer: std.bytes.Bytes, mut vt_bytes: std.bytes.Bytes) {
+    if image_id == 0u32 {
+        return
+    }
+    let spec = PlaceSpec {
+        row: cursor_row,
+        col: cursor_col,
+        cols: cols,
+        rows: rows,
+        p: key_u32(keys, 112u8),
+        cflag: key_u32(keys, 67u8),
+        quiet: key_u32(keys, 113u8),
+    }
+    let transmit_keys = display_transmit_keys(keys)
+    handle_transmit(mut mx, pane, rect, visible, image_id, 0u32, transmit_keys, payload, has_payload, raw, .Some(spec), mut outer, mut vt_bytes)
+}
+
+priv fn handle_place(mut mx: KittyMux, pane: PaneId, rect: Rect, cursor_row: u32, cursor_col: u32, visible: bool, image_id: u32, cols: u32, rows: u32, keys: str, mut outer: std.bytes.Bytes, mut vt_bytes: std.bytes.Bytes, raw: [u8]) {
+    if image_id == 0u32 {
+        return
+    }
+    let spec = PlaceSpec {
+        row: cursor_row,
+        col: cursor_col,
+        cols: cols,
+        rows: rows,
+        p: key_u32(keys, 112u8),
+        cflag: key_u32(keys, 67u8),
+        quiet: key_u32(keys, 113u8),
+    }
+    let key = ImageKey { pane: pane.raw, local: image_id }
+    let outer_id = ensure_outer(mut mx, pane.raw, image_id)
+    emit_place_spec(mut mx, key, rect, visible, outer_id, spec, mut outer)
+}
+
+priv fn emit_place_spec(mut mx: KittyMux, key: ImageKey, rect: Rect, visible: bool, outer_id: u32, spec: PlaceSpec, mut outer: std.bytes.Bytes) {
+    let placed = Placement {
+        row: spec.row,
+        col: spec.col,
+        cols: spec.cols,
+        rows: spec.rows,
+        shown: visible && fits_in(rect, spec.row, spec.col),
+        p: spec.p,
+        cflag: spec.cflag,
+        quiet: spec.quiet,
+    }
+    mx.placements.insert(key, placed)
+    if placed.shown {
+        write_placement(mut outer, outer_id, rect, spec.row, spec.col, spec.cols, spec.rows, spec.p, spec.cflag, spec.quiet)
+    }
+}
+
+priv fn handle_delete(mut mx: KittyMux, pane: PaneId, image_id: u32, by_id: bool, free_data: bool, keys: str, payload: [u8], has_payload: bool, mut outer: std.bytes.Bytes) {
+    if !by_id || image_id == 0u32 {
+        return
+    }
+    let key = ImageKey { pane: pane.raw, local: image_id }
+    match mx.ids.lookup(key) {
+        .Some(outer_id) => {
+            let command = std.bytes.Bytes.new()
+            write_command(mut command, replace_key(keys, 105u8, outer_id), payload, has_payload)
+            outer.push_bytes(command.view_of())
+            if free_data {
+                let _ = mx.ids.remove(key)
+                let _ = mx.placements.remove(key)
+            } else {
+                match mx.placements.lookup(key) {
+                    .Some(meta) => {
+                        mx.placements.insert(key, hidden_meta(meta))
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Keeps only transmission keys from an `a=T` command and turns the action into `a=t`.
+priv fn display_transmit_keys(keys: str) -> str {
+    let parts = keys.split(",")
+    let kept = Vec.new<str>()
+    for p in parts {
+        if p.len() >= 2u64 && p.byte(1u64) == EQUALS {
+            let k = p.byte(0u64)
+            if k == 99u8 || k == 114u8 || k == 67u8 || k == 112u8 || k == 88u8 || k == 89u8 || k == 85u8 || k == 122u8 {
+                // c, r, C, p, X, Y, U, z belong to placement, not transmission.
+            } else if k == 97u8 {
+                kept.push("a=t")
+            } else {
+                kept.push(p.clone())
+            }
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    std.text.join(kept, ",")
+}
+
+priv fn write_raw_vt(mut vt_bytes: std.bytes.Bytes, raw: [u8]) {
+    vt_bytes.push_str("\x1b_G")
+    vt_bytes.push_bytes(raw)
+    vt_bytes.push_str("\x1b\\")
+}
+
+priv fn write_command(mut out: std.bytes.Bytes, keys: str, payload: [u8], has_payload: bool) {
+    out.push_str("\x1b_G")
+    out.push_str(keys)
+    if has_payload {
+        out.push_str(";")
+        out.push_bytes(payload)
+    }
+    out.push_str("\x1b\\")
+}
+
+priv fn write_placement(mut out: std.bytes.Bytes, outer_id: u32, rect: Rect, row: u32, col: u32, want_c: u32, want_r: u32, p: Option<u32>, cflag: Option<u32>, quiet: Option<u32>) {
+    let c = clamp_cells(want_c, rect.w - col)
+    let r = clamp_cells(want_r, rect.h - row)
+    out.push_str("\x1b7\x1b[${rect.y + row + 1u32};${rect.x + col + 1u32}H\x1b_Ga=p,i=${outer_id}")
+    match p {
+        .Some(v) => out.push_str(",p=${v}"),
+        .None => (),
+    }
+    if c > 0u32 {
+        out.push_str(",c=${c}")
+    }
+    if r > 0u32 {
+        out.push_str(",r=${r}")
+    }
+    match cflag {
+        .Some(v) => out.push_str(",C=${v}"),
+        .None => (),
+    }
+    match quiet {
+        .Some(v) => out.push_str(",q=${v}"),
+        .None => (),
+    }
+    out.push_str("\x1b\\\x1b8")
+}
+
+priv fn clamp_cells(want: u32, avail: u32) -> u32 {
+    if want == 0u32 {
+        0u32
+    } else if want > avail {
+        avail
+    } else {
+        want
+    }
+}
+
+priv fn fits_in(rect: Rect, row: u32, col: u32) -> bool {
+    row < rect.h && col < rect.w
+}
+
+priv fn write_hide(mut out: std.bytes.Bytes, outer_id: u32) {
+    if outer_id != 0u32 {
+        out.push_str("\x1b_Ga=d,d=i,i=${outer_id},q=2\x1b\\")
+    }
+}
+
+priv fn write_free(mut out: std.bytes.Bytes, outer_id: u32) {
+    if outer_id != 0u32 {
+        out.push_str("\x1b_Ga=d,d=I,i=${outer_id},q=2\x1b\\")
+    }
+}
+
+priv fn replace_key(keys: str, key: u8, value: u32) -> str {
+    let parts = keys.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.len() >= 2u64 && p.byte(0u64) == key && p.byte(1u64) == EQUALS {
+            let lead = p[0u64..1u64]
+            parts[i] = "${lead}=${value}"
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn key_u32(keys: str, key: u8) -> Option<u32> {
+    for p in keys.split(",") {
+        if p.len() >= 2u64 && p.byte(0u64) == key && p.byte(1u64) == EQUALS {
+            let v = std.num.parse_u32(p[2u64..p.len()]) ?? 0u32
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn append_full(mut out: std.bytes.Bytes, raw: [u8]) {
+    out.push_str("\x1b_G")
+    out.push_bytes(raw)
+    out.push_str("\x1b\\")
+}
+
+priv fn emit_text(data: [u8], from: u64, to: u64, mut vt_bytes: std.bytes.Bytes, mut outer: std.bytes.Bytes, to_outer_text: bool) {
+    if from < to {
+        if to_outer_text {
+            outer.push_bytes(data[from..to])
+        } else {
+            vt_bytes.push_bytes(data[from..to])
+        }
+    }
+}
+
+/// Finds the `ESC \` that closes an APC command payload.
+priv fn find_st(data: [u8], from: u64, n: u64) -> Option<u64> {
+    let p = from
+    while p < n {
+        let e = std.bytes.find_byte(data, p, n, ESC)
+        if e >= n {
+            break
+        }
+        if e + 1u64 < n && data[e + 1u64] == BACKSLASH {
+            return .Some(e)
+        }
+        p = e + 1u64
+    }
+    .None
+}
+
+/// Finds the closing `ESC \` of a DCS payload while skipping tmux's doubled `ESC ESC` escapes.
+priv fn find_dcs_end(data: [u8], from: u64, n: u64) -> Option<u64> {
+    let p = from
+    while p < n {
+        let e = std.bytes.find_byte(data, p, n, ESC)
+        if e >= n {
+            break
+        }
+        if e + 1u64 >= n {
+            return .None
+        }
+        if data[e + 1u64] == ESC {
+            p = e + 2u64
+        } else if data[e + 1u64] == BACKSLASH {
+            return .Some(e)
+        } else {
+            p = e + 1u64
+        }
+    }
+    .None
+}
+
+/// Finds the BEL or `ESC \` that ends an OSC, returning its position and terminator length.
+priv fn find_osc_end(data: [u8], from: u64, n: u64) -> Option<(u64, u64)> {
+    let p = from
+    while p < n {
+        let bel = std.bytes.find_byte(data, p, n, BEL)
+        let esc = std.bytes.find_byte(data, p, n, ESC)
+        if bel < esc && bel < n {
+            return .Some((bel, 1u64))
+        }
+        if esc >= n {
+            break
+        }
+        if esc + 1u64 >= n {
+            return .None
+        }
+        if data[esc + 1u64] == BACKSLASH {
+            return .Some((esc, 2u64))
+        }
+        p = esc + 1u64
+    }
+    .None
+}
+
+priv fn is_osc9(data: [u8], from: u64, to: u64) -> bool {
+    if to < from + 2u64 {
+        return false
+    }
+    data[from] == 0x39u8 && data[from + 1u64] == SEMICOLON
+}

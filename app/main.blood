@@ -1,0 +1,4 @@
+/// The server, client, and tmux-compatible CLI entry point belongs here; the `cli-main` card fills it in.
+namespace bmux
+
+pub const PRESENT: bool = true

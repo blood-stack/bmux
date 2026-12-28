@@ -1,0 +1,8 @@
+/// `bmuxcore`: pure, testable multiplexer logic — types, layout, config, format, copy-mode,
+/// Kitty passthrough, the wire protocol, and session state. Zero C and zero FFI.
+Package {
+    name: "bmuxcore"
+    version: "0.1.0"
+    deps: [Dep { name: "vt" }]
+    caps: []
+}

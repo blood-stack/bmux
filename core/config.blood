@@ -1,0 +1,346 @@
+/// tmux configuration parsing for `bmuxcore`: one physical line into command argv lists, a whole
+/// config text into `ParsedCommand`s with their source lines, and key names into tmux canonical
+/// spelling.
+///
+/// Behaviour follows the tmux config lexer: `#` starts a comment at a word boundary outside quotes,
+/// single quotes are literal, double quotes honour `\\` and `\"` while keeping other backslash
+/// sequences such as `\e`, a bare `;` ends a command, `\;` is kept as a literal separator word for
+/// a binding's command list, and a trailing `\` outside a single quote joins the next physical line.
+namespace bmuxcore
+
+/// One parsed config command: its words and the physical line it started on.
+pub struct ParsedCommand {
+    pub argv: Vec<str>,
+    pub line: u64,
+}
+
+/// Splits one command line into command word lists.
+///
+/// A bare `;` outside quotes ends a command; `\;` becomes its own word so a binding keeps the
+/// separator for its command list; quoted text contributes one word even when it holds spaces,
+/// `;`, or `#`. Errors carry line `0`, since a raw line has no source line.
+pub fn tokenize_command_line(line: str) -> Result<Vec<Vec<str>>, Error> {
+    let commands = Vec.new<Vec<str>>()
+    let argv = Vec.new<str>()
+    let token = Vec.new<u8>()
+    let started = false
+    let quote = 0u8
+    let format_depth = 0u32
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote == 1u8 {
+            // Single quotes are literal: no escapes, and a `;` or `#` is ordinary text.
+            if b == 39u8 { quote = 0u8 } else { token.push(b) }
+            i += 1u64
+        } else if quote == 2u8 {
+            // Double quotes honour `\\` and `\"`; other backslash sequences stay as written.
+            if b == 34u8 {
+                quote = 0u8
+                i += 1u64
+            } else if b == 92u8 && i + 1u64 < line.len() {
+                let escaped = line.byte(i + 1u64)
+                if escaped == 92u8 || escaped == 34u8 {
+                    token.push(escaped)
+                } else {
+                    token.push(b)
+                    token.push(escaped)
+                }
+                i += 2u64
+            } else {
+                token.push(b)
+                i += 1u64
+            }
+        } else if format_depth > 0u32 {
+            // Inside an unquoted `#{...}` format: braces nest and `;` is ordinary text.
+            if b == 123u8 {
+                format_depth += 1u32
+            } else if b == 125u8 {
+                format_depth -= 1u32
+            }
+            token.push(b)
+            started = true
+            i += 1u64
+        } else if b == 39u8 {
+            quote = 1u8
+            started = true
+            i += 1u64
+        } else if b == 34u8 {
+            quote = 2u8
+            started = true
+            i += 1u64
+        } else if b == 92u8 {
+            // `\;` survives as a word of its own; any other escape yields the next byte.
+            if i + 1u64 < line.len() {
+                let escaped = line.byte(i + 1u64)
+                if escaped == 59u8 {
+                    token.push(92u8)
+                    token.push(59u8)
+                } else {
+                    token.push(escaped)
+                }
+                started = true
+                i += 2u64
+            } else {
+                token.push(92u8)
+                started = true
+                i += 1u64
+            }
+        } else if b == 59u8 {
+            if started {
+                let word = token_text(token)?
+                argv.push(word)
+                token.clear()
+                started = false
+            }
+            if !argv.is_empty() {
+                commands.push(std.mem.replace(mut argv, Vec.new<str>()))
+            }
+            i += 1u64
+        } else if b == 35u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 123u8 {
+            // An unquoted `#{format}` starts here; its braces nest and inner `;` stays literal.
+            token.push(35u8)
+            token.push(123u8)
+            started = true
+            format_depth = 1u32
+            i += 2u64
+        } else if b == 35u8 && !started {
+            i = line.len()
+        } else if b == 32u8 || b == 9u8 {
+            if started {
+                let word = token_text(token)?
+                argv.push(word)
+                token.clear()
+                started = false
+            }
+            i += 1u64
+        } else {
+            token.push(b)
+            started = true
+            i += 1u64
+        }
+    }
+    if quote == 1u8 {
+        return .Err(.ParseError { line: 0u64, detail: "unterminated single quote" })
+    }
+    if quote == 2u8 {
+        return .Err(.ParseError { line: 0u64, detail: "unterminated double quote" })
+    }
+    if format_depth != 0u32 {
+        return .Err(.ParseError { line: 0u64, detail: "unterminated format" })
+    }
+    if started {
+        let word = token_text(token)?
+        argv.push(word)
+        token.clear()
+    }
+    if !argv.is_empty() {
+        commands.push(std.mem.replace(mut argv, Vec.new<str>()))
+    }
+    .Ok(commands)
+}
+
+/// The UTF-8 text of a collected token, or a `ParseError` when the bytes are malformed.
+priv fn token_text(token: Vec<u8>) -> Result<str, Error> {
+    try {
+        let text = std.text.from_utf8_slice(token.view_of())?
+        .Ok(text)
+    } catch {
+        std.Malformed { .. } => .Err(.ParseError { line: 0u64, detail: "invalid UTF-8 in token" }),
+    }
+}
+
+/// Parses a whole tmux config text into commands, each tagged with its starting line.
+pub fn parse_config(text: str) -> Result<Vec<ParsedCommand>, Error> {
+    let out = Vec.new<ParsedCommand>()
+    let lines = text.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let start = i + 1u64
+        let logical = std.text.with_capacity(lines[i].len())
+        let j = i
+        let phys = strip_cr(lines[j].clone())
+        while continuation(phys) && j + 1u64 < lines.len() {
+            logical.push(phys[0u64..phys.len() - 1u64])
+            j += 1u64
+            phys = strip_cr(lines[j].clone())
+        }
+        logical.push(phys.clone())
+        match tokenize_command_line(logical) {
+            .Ok(cmds) => {
+                for argv in move cmds {
+                    out.push(ParsedCommand { argv, line: start })
+                }
+            },
+            .Err(e) => return .Err(at_line(move e, start)),
+        }
+        i = j + 1u64
+    }
+    .Ok(out)
+}
+
+/// Canonicalizes a key name such as `C-Space`, `M-Enter`, `S-WheelUpPane`, `User0`, or `M-h`.
+///
+/// Modifier prefixes are accepted in any order and spelling (`C-`/`Ctrl-`, `M-`/`Alt-`/`Meta-`,
+/// `S-`/`Shift-`) and emitted as `C-`, `M-`, `S-`. Named keys are matched case-insensitively; a
+/// one-byte letter key keeps its case, so `H` and `h` stay distinct. An empty or unknown key is
+/// `Error.InvalidCommand`.
+pub fn normalize_key_name(raw: str) -> Result<str, Error> {
+    let rest = raw.trim().clone()
+    if rest.is_empty() {
+        return .Err(.InvalidCommand { detail: "empty key name" })
+    }
+    let ctrl = false
+    let alt = false
+    let shift = false
+    let again = true
+    while again && !rest.is_empty() {
+        again = false
+        let lower = lower_ascii(rest)
+        if lower.starts_with("ctrl-") {
+            ctrl = true
+            rest = rest[5u64..rest.len()].clone()
+            again = true
+        } else if lower.starts_with("c-") {
+            ctrl = true
+            rest = rest[2u64..rest.len()].clone()
+            again = true
+        } else if lower.starts_with("meta-") {
+            alt = true
+            rest = rest[5u64..rest.len()].clone()
+            again = true
+        } else if lower.starts_with("alt-") {
+            alt = true
+            rest = rest[4u64..rest.len()].clone()
+            again = true
+        } else if lower.starts_with("m-") {
+            alt = true
+            rest = rest[2u64..rest.len()].clone()
+            again = true
+        } else if lower.starts_with("shift-") {
+            shift = true
+            rest = rest[6u64..rest.len()].clone()
+            again = true
+        } else if lower.starts_with("s-") {
+            shift = true
+            rest = rest[2u64..rest.len()].clone()
+            again = true
+        }
+    }
+    if rest.is_empty() {
+        return .Err(.InvalidCommand { detail: "modifier without a key" })
+    }
+    let name: str = if rest.len() == 1u64 {
+        rest.clone()
+    } else {
+        match named_key(lower_ascii(rest)) {
+            .Some(canonical) => canonical,
+            .None => return .Err(.InvalidCommand { detail: "unknown key name: $rest" }),
+        }
+    }
+    let out = std.text.with_capacity(rest.len() + 8u64)
+    if ctrl { out.push("C-") }
+    if alt { out.push("M-") }
+    if shift { out.push("S-") }
+    out.push(name)
+    .Ok(out)
+}
+
+/// `s` without a trailing carriage return, so CRLF files parse the same as LF files.
+priv fn strip_cr(s: str) -> str {
+    if !s.ends_with("\r") {
+        return s.clone()
+    }
+    s[0u64..s.len() - 1u64].clone()
+}
+
+/// Whether a physical line ends with an unescaped backslash, i.e. continues on the next line.
+///
+/// Only the trailing run of backslashes matters: an odd count ends in an escape of the newline,
+/// while an even count ends in a literal backslash.
+priv fn continuation(s: str) -> bool {
+    let n = 0u64
+    let i = s.len()
+    while i > 0u64 && s.byte(i - 1u64) == 92u8 {
+        n += 1u64
+        i -= 1u64
+    }
+    n % 2u64 == 1u64
+}
+
+/// Rebuilds a parser error with the physical line that produced it.
+priv fn at_line(move e: Error, line: u64) -> Error {
+    match e {
+        .ParseError { detail, .. } => .ParseError { line, detail: detail.clone() },
+        other => other,
+    }
+}
+
+/// ASCII-lowercase copy of `s`, so named keys and modifier prefixes match case-insensitively.
+priv fn lower_ascii(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        out.push_scalar(if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c })
+    }
+    out
+}
+
+/// The tmux canonical spelling for a lower-case key name, or `Option.None` when it is unknown.
+///
+/// `UserN` names are validated digit by digit so a stray suffix never becomes a key.
+priv fn named_key(lower: str) -> Option<str> {
+    if lower == "space" { return .Some("Space") }
+    if lower == "enter" || lower == "return" || lower == "cr" { return .Some("Enter") }
+    if lower == "tab" { return .Some("Tab") }
+    if lower == "bspace" || lower == "backspace" || lower == "bs" { return .Some("BSpace") }
+    if lower == "escape" || lower == "esc" { return .Some("Escape") }
+    if lower == "delete" || lower == "del" || lower == "dc" { return .Some("Delete") }
+    if lower == "insert" || lower == "ins" || lower == "ic" { return .Some("Insert") }
+    if lower == "home" { return .Some("Home") }
+    if lower == "end" { return .Some("End") }
+    if lower == "pageup" || lower == "pgup" { return .Some("PageUp") }
+    if lower == "pagedown" || lower == "pgdn" { return .Some("PageDown") }
+    if lower == "up" { return .Some("Up") }
+    if lower == "down" { return .Some("Down") }
+    if lower == "left" { return .Some("Left") }
+    if lower == "right" { return .Some("Right") }
+    if lower == "wheeluppane" { return .Some("WheelUpPane") }
+    if lower == "wheeldownpane" { return .Some("WheelDownPane") }
+    if lower == "wheelupstatus" { return .Some("WheelUpStatus") }
+    if lower == "wheeldownstatus" { return .Some("WheelDownStatus") }
+    if lower == "wheelupborder" { return .Some("WheelUpBorder") }
+    if lower == "wheeldownborder" { return .Some("WheelDownBorder") }
+    if lower == "mousedown1pane" { return .Some("MouseDown1Pane") }
+    if lower == "mouseup1pane" { return .Some("MouseUp1Pane") }
+    if lower == "mousedrag1pane" { return .Some("MouseDrag1Pane") }
+    if lower == "mousedragend1pane" { return .Some("MouseDragEnd1Pane") }
+    if lower == "doubleclick1pane" { return .Some("DoubleClick1Pane") }
+    if lower == "tripleclick1pane" { return .Some("TripleClick1Pane") }
+    if lower.starts_with("f") && lower.len() > 1u64 && lower.len() <= 3u64 {
+        let digits = lower[1u64..lower.len()].clone()
+        if digits_ok(digits) {
+            let n = std.text.parse_u64(digits) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if n >= 1u64 && n <= 12u64 { return .Some("F$n") }
+        }
+    }
+    if lower.starts_with("user") && lower.len() > 4u64 {
+        let digits = lower[4u64..lower.len()].clone()
+        if digits_ok(digits) {
+            let name = std.text.with_capacity(8u64)
+            name.push("User")
+            name.push(digits)
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+/// Whether every byte of `s` is an ASCII digit.
+priv fn digits_ok(s: str) -> bool {
+    let ok = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { ok = false }
+    }
+    ok
+}

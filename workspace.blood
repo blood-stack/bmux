@@ -1,0 +1,12 @@
+Workspace {
+    toolchain: "0.0.25"
+    // Ours, then Blood's own packages, which scripts/vendor copies into the git-ignored pkg/.
+    // `pkg/vt` is the VT500/xterm emulator and its Kitty graphics parser, `pkg/pty` the PTY
+    // layer, `pkg/ansi` the control-sequence scanner, `pkg/terminal` the terminal host and
+    // frame encoder, `pkg/ui/tokens` the shared cell-lane tokens, and `pkg/verify` the model
+    // checkers the test suites use. All are pinned to the Blood tag v0.0.25 and never edited.
+    members: [
+        "core", "native", "app",
+        "pkg/ansi", "pkg/pty", "pkg/terminal", "pkg/ui/tokens", "pkg/verify", "pkg/vt",
+    ]
+}

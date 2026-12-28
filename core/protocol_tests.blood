@@ -1,0 +1,227 @@
+/// Unit tests for `bmuxcore`'s length-prefixed wire protocol: the little-endian header, the 16 MiB
+/// payload cap, streaming decode that waits for complete frames, and typed rejections.
+namespace bmuxcore
+
+/// Every frame kind the protocol defines: `Hello`(1) through `Exit`(10).
+priv fn frame_kinds() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for kind in 1u8..=10u8 {
+        out.push(kind)
+    }
+    out
+}
+
+/// The encoded frame, or an empty buffer the tests then fail against.
+priv fn encoded(move r: Result<std.bytes.Bytes, Error>) -> std.bytes.Bytes {
+    match r {
+        .Ok(frame) => frame,
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+}
+
+/// The decoded `(kind, text, consumed)` triple, with `(0, "", 0)` for a waiting or failed decode.
+priv fn frame_parts(move r: Result<Option<(u8, std.bytes.Bytes, u64)>, Error>) -> (u8, str, u64) {
+    match r {
+        .Ok(.Some((kind, payload, used))) => (kind, payload.to_str() ?? "", used),
+        .Ok(.None) => (0u8, "", 0u64),
+        .Err(_) => (0u8, "", 0u64),
+    }
+}
+
+/// Whether the decoder reports the buffer as a still-incomplete frame.
+priv fn is_waiting(move r: Result<Option<(u8, std.bytes.Bytes, u64)>, Error>) -> bool {
+    match r {
+        .Ok(frame) => frame is .None,
+        .Err(_) => false,
+    }
+}
+
+/// Whether the decoder rejected the buffer as larger than the payload cap.
+priv fn is_limit_failure(move r: Result<Option<(u8, std.bytes.Bytes, u64)>, Error>) -> bool {
+    match r {
+        .Err(e) => e is .LimitExceeded { .. },
+        .Ok(_) => false,
+    }
+}
+
+/// Whether the decoder rejected the buffer as carrying an unknown frame kind.
+priv fn is_protocol_failure(move r: Result<Option<(u8, std.bytes.Bytes, u64)>, Error>) -> bool {
+    match r {
+        .Err(e) => e is .ProtocolError { .. },
+        .Ok(_) => false,
+    }
+}
+
+/// Whether the encoder refused an unknown frame kind.
+priv fn is_encode_protocol_failure(move r: Result<std.bytes.Bytes, Error>) -> bool {
+    match r {
+        .Err(e) => e is .ProtocolError { .. },
+        .Ok(_) => false,
+    }
+}
+
+/// Whether the encoder refused a payload larger than the frame cap.
+priv fn is_encode_limit_failure(move r: Result<std.bytes.Bytes, Error>) -> bool {
+    match r {
+        .Err(e) => e is .LimitExceeded { .. },
+        .Ok(_) => false,
+    }
+}
+
+/// A header-only buffer announcing `payload_len` bytes of the given kind.
+priv fn header_only(payload_len: u32, kind: u8) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(payload_len)
+    buf.push_byte(kind)
+    buf
+}
+
+/// A payload of `len` identical bytes, for exercising the frame size boundary.
+priv fn filled_payload(len: u64) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.resize(len, 97u8)
+    buf
+}
+
+test "a Hello frame round-trips its payload" {
+    let payload = std.bytes.of_str("hi")
+    let frame = encoded(encode_frame(1u8, payload.view_of()))
+    let (kind, text, used) = frame_parts(try_decode_frame(frame.view_of()))
+    assert kind == 1u8
+    assert text == "hi"
+    assert used == 7u64
+}
+
+test "every frame kind round-trips its payload" {
+    let payload = std.bytes.of_str("abc")
+    for expected in frame_kinds() {
+        let frame = encoded(encode_frame(expected, payload.view_of()))
+        let (kind, text, used) = frame_parts(try_decode_frame(frame.view_of()))
+        assert kind == expected
+        assert text == "abc"
+        assert used == 8u64
+    }
+}
+
+test "an empty payload encodes to a five-byte frame and round-trips" {
+    let empty = std.bytes.of_str("")
+    let frame = encoded(encode_frame(10u8, empty.view_of()))
+    assert frame.len() == 5u64
+    let (kind, text, used) = frame_parts(try_decode_frame(frame.view_of()))
+    assert kind == 10u8
+    assert text == ""
+    assert used == 5u64
+}
+
+test "the length prefix is little-endian and precedes the kind byte" {
+    let payload = std.bytes.of_str("abc")
+    let frame = encoded(encode_frame(1u8, payload.view_of()))
+    assert frame.byte(0u64) == 3u8
+    assert frame.byte(1u64) == 0u8
+    assert frame.byte(2u64) == 0u8
+    assert frame.byte(3u64) == 0u8
+    assert frame.byte(4u64) == 1u8
+}
+
+test "three buffered bytes are not yet a header" {
+    let buf = std.bytes.of_str("abc")
+    assert is_waiting(try_decode_frame(buf.view_of()))
+}
+
+test "four buffered bytes are not yet a header" {
+    let buf = std.bytes.of_str("abcd")
+    assert is_waiting(try_decode_frame(buf.view_of()))
+}
+
+test "a header announcing more payload than is buffered waits" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(3u32)
+    buf.push_byte(4u8)
+    buf.push_bytes(std.bytes.of_str("xy").view_of())
+    assert buf.len() == 7u64
+    assert is_waiting(try_decode_frame(buf.view_of()))
+}
+
+test "back-to-back frames decode one at a time from the consumed count" {
+    let first = std.bytes.of_str("ab")
+    let second = std.bytes.of_str("cd")
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(encoded(encode_frame(1u8, first.view_of())).view_of())
+    all.push_bytes(encoded(encode_frame(2u8, second.view_of())).view_of())
+    let (first_kind, first_text, first_used) = frame_parts(try_decode_frame(all.view_of()))
+    assert first_kind == 1u8
+    assert first_text == "ab"
+    assert first_used == 7u64
+    let rest = all.view_range(first_used, all.len())
+    let (second_kind, second_text, second_used) = frame_parts(try_decode_frame(rest))
+    assert second_kind == 2u8
+    assert second_text == "cd"
+    assert second_used == 7u64
+}
+
+test "a payload one byte over the cap is rejected as too large" {
+    let buf = header_only(16_777_217u32, 1u8)
+    assert is_limit_failure(try_decode_frame(buf.view_of()))
+}
+
+test "a payload exactly at the cap is not rejected as too large" {
+    let buf = header_only(16_777_216u32, 1u8)
+    assert is_waiting(try_decode_frame(buf.view_of()))
+}
+
+test "a payload exactly at the cap encodes to a full frame that decodes back" {
+    let payload = filled_payload(MAX_FRAME_BYTES)
+    let frame = encoded(encode_frame(1u8, payload.view_of()))
+    assert frame.len() == MAX_FRAME_BYTES + 5u64
+    match try_decode_frame(frame.view_of()) {
+        .Ok(.Some((kind, got, used))) => {
+            assert kind == 1u8
+            assert got.len() == MAX_FRAME_BYTES
+            assert used == MAX_FRAME_BYTES + 5u64
+            assert std.bytes.eq(got.view_of(), payload.view_of())
+        }
+        .Ok(.None) => assert false,
+        .Err(_) => assert false,
+    }
+}
+
+test "a payload one byte over the cap is refused by the encoder" {
+    let payload = filled_payload(MAX_FRAME_BYTES + 1u64)
+    assert is_encode_limit_failure(encode_frame(1u8, payload.view_of()))
+}
+
+test "an unknown frame kind in a complete frame is a protocol error" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(2u32)
+    buf.push_byte(11u8)
+    buf.push_bytes(std.bytes.of_str("ab").view_of())
+    assert is_protocol_failure(try_decode_frame(buf.view_of()))
+}
+
+test "an unknown frame kind is refused by the encoder" {
+    let empty = std.bytes.of_str("")
+    assert is_encode_protocol_failure(encode_frame(0u8, empty.view_of()))
+    assert is_encode_protocol_failure(encode_frame(11u8, empty.view_of()))
+}
+
+test "an empty payload is refused when the kind is unknown" {
+    let buf = header_only(0u32, 0u8)
+    assert is_protocol_failure(try_decode_frame(buf.view_of()))
+}
+
+test "a binary payload round-trips byte for byte" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0u8)
+    payload.push_byte(255u8)
+    payload.push_byte(128u8)
+    let frame = encoded(encode_frame(7u8, payload.view_of()))
+    match try_decode_frame(frame.view_of()) {
+        .Ok(.Some((kind, got, used))) => {
+            assert kind == 7u8
+            assert std.bytes.eq(got.view_of(), payload.view_of())
+            assert used == 8u64
+        }
+        .Ok(.None) => assert false,
+        .Err(_) => assert false,
+    }
+}

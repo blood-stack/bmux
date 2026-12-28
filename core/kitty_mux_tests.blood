@@ -1,0 +1,360 @@
+/// Unit tests for `bmuxcore`'s Kitty graphics mux: incremental APC/DCS scanning, per-pane image id
+/// remapping, placement clipping, hide/close cleanup, resize replay, and OSC 9 passthrough.
+namespace bmuxcore
+
+priv fn rect_at(x: u32, y: u32, w: u32, h: u32) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+/// Feeds one chunk to a fresh-call helper and returns the two byte streams as text.
+priv fn feed(mut mx: KittyMux, pane: u32, r: Rect, row: u32, col: u32, visible: bool, mode: PassthroughMode, text: str) -> (str, str) {
+    let b = std.bytes.of_str(text)
+    let out = mx.feed_pane_bytes(PaneId { raw: pane }, r, row, col, visible, mode, b.view_of())
+    (out.vt_bytes.to_str() ?? "", out.outer_bytes.to_str() ?? "")
+}
+
+test "ordinary text passes to the terminal untouched" {
+    let mx = KittyMux.new()
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "hello")
+    assert vt == "hello"
+    assert outer == ""
+}
+
+test "a CSI color sequence passes to the terminal untouched" {
+    let mx = KittyMux.new()
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b[31mred")
+    assert vt == "\x1b[31mred"
+    assert outer == ""
+}
+
+test "feeding one byte at a time matches feeding the whole sequence" {
+    let sequence = "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\tail"
+    let whole = KittyMux.new()
+    let (watched_vt, watched_outer) = feed(mut whole, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, sequence)
+    let split = KittyMux.new()
+    let got_vt = std.bytes.Bytes.new()
+    let got_outer = std.bytes.Bytes.new()
+    for i in 0..sequence.len() {
+        let (v, o) = feed(mut split, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, sequence[i..i + 1u64])
+        got_vt.push_str(v)
+        got_outer.push_str(o)
+    }
+    assert got_vt.to_str()? == watched_vt
+    assert got_outer.to_str()? == watched_outer
+}
+
+test "a transmit split across calls is held until its terminator arrives" {
+    let mx = KittyMux.new()
+    let (v1, o1) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,")
+    assert v1 == ""
+    assert o1 == ""
+    let (v2, o2) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "q=2,i=7;L2E=\x1b\\")
+    assert v2 == ""
+    assert o2 == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+}
+
+test "a transmit remaps the pane-local image id to the first outer id" {
+    let mx = KittyMux.new()
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert vt == ""
+    assert outer == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+}
+
+test "two panes reusing one local image id get distinct outer ids" {
+    let mx = KittyMux.new()
+    let (_, first) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let (_, second) = feed(mut mx, 2u32, rect_at(20u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert first == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+    assert second == "\x1b_Ga=t,f=100,t=f,q=2,i=2;L2E=\x1b\\"
+}
+
+test "repeating a transmit keeps its allocated outer id" {
+    let mx = KittyMux.new()
+    let (_, first) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let (_, again) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert first == again
+    assert again == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+}
+
+test "a chunked upload emits nothing until the final chunk arrives" {
+    let mx = KittyMux.new()
+    let (_, head) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7,m=1;YWFh\x1b\\")
+    assert head == ""
+}
+
+test "a chunked upload rewrites only the head id and keeps both chunks together" {
+    let mx = KittyMux.new()
+    let (_, head) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7,m=1;YWFh\x1b\\")
+    assert head == ""
+    let (_, tail) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Gm=0;Ym9i\x1b\\")
+    assert tail == "\x1b_Ga=t,f=100,t=f,q=2,i=1,m=1;YWFh\x1b\\\x1b_Gm=0;Ym9i\x1b\\"
+}
+
+test "a placement wraps the cursor, offsets to the pane origin, and restores it" {
+    let mx = KittyMux.new()
+    let (_, transmit) = feed(mut mx, 1u32, rect_at(2u32, 3u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert transmit == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+    let (_, placed) = feed(mut mx, 1u32, rect_at(2u32, 3u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=10,r=4,C=1,q=2\x1b\\")
+    assert placed == "\x1b7\x1b[4;3H\x1b_Ga=p,i=1,p=1,c=10,r=4,C=1,q=2\x1b\\\x1b8"
+}
+
+test "a placement at an inner cursor moves to the pane offset plus the cursor" {
+    let mx = KittyMux.new()
+    let (_, placed) = feed(mut mx, 1u32, rect_at(1u32, 0u32, 20u32, 10u32), 2u32, 3u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    assert placed == "\x1b7\x1b[3;5H\x1b_Ga=p,i=1,p=1,c=2,r=2,C=1,q=2\x1b\\\x1b8"
+}
+
+test "a placement clamps columns and rows to the remaining pane bounds" {
+    let mx = KittyMux.new()
+    let (_, placed) = feed(mut mx, 1u32, rect_at(2u32, 3u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=20,r=10,C=1,q=2\x1b\\")
+    assert placed == "\x1b7\x1b[4;3H\x1b_Ga=p,i=1,p=1,c=10,r=4,C=1,q=2\x1b\\\x1b8"
+}
+
+test "a hidden pane suppresses its placement" {
+    let mx = KittyMux.new()
+    let (_, placed) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, false, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    assert placed == ""
+}
+
+test "a placement below the pane bounds is suppressed" {
+    let mx = KittyMux.new()
+    let (_, placed) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 5u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    assert placed == ""
+}
+
+test "hide_pane deletes the pane placements with d=i and keeps the image data" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    let hidden = mx.hide_pane(PaneId { raw: 1u32 })
+    assert hidden.to_str()? == "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
+}
+
+test "hide_pane leaves a transmit-only image alone" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let hidden = mx.hide_pane(PaneId { raw: 1u32 })
+    assert hidden.to_str()? == ""
+}
+
+test "close_pane frees the pane data with d=I and forgets the mapping" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let freed = mx.close_pane(PaneId { raw: 1u32 })
+    assert freed.to_str()? == "\x1b_Ga=d,d=I,i=1,q=2\x1b\\"
+    let (_, again) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert again == "\x1b_Ga=t,f=100,t=f,q=2,i=2;L2E=\x1b\\"
+}
+
+test "remap_on_resize replays a remembered placement at the new origin" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    let replay = mx.remap_on_resize(PaneId { raw: 1u32 }, rect_at(5u32, 6u32, 20u32, 8u32), true)
+    assert replay.to_str()? == "\x1b7\x1b[7;6H\x1b_Ga=p,i=1,p=1,c=2,r=2,C=1,q=2\x1b\\\x1b8"
+}
+
+test "remap_on_resize hides a placement that no longer fits" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 8u32, true, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    let replay = mx.remap_on_resize(PaneId { raw: 1u32 }, rect_at(0u32, 0u32, 4u32, 4u32), true)
+    assert replay.to_str()? == "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
+}
+
+test "remap_on_resize replays a placement suppressed while the pane was hidden" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, false, .Off, "\x1b_Ga=p,i=7,p=1,c=2,r=2,C=1,q=2\x1b\\")
+    let replay = mx.remap_on_resize(PaneId { raw: 1u32 }, rect_at(0u32, 0u32, 10u32, 4u32), true)
+    assert replay.to_str()? == "\x1b7\x1b[1;1H\x1b_Ga=p,i=1,p=1,c=2,r=2,C=1,q=2\x1b\\\x1b8"
+}
+
+test "an OSC 9 from a hidden pane passes only in all mode" {
+    let mx = KittyMux.new()
+    let (_, all) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, false, .All, "\x1b]9;hi\x1b\\")
+    let (_, on) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, false, .On, "\x1b]9;hi\x1b\\")
+    assert all == "\x1b]9;hi\x1b\\"
+    assert on == ""
+}
+
+test "an OSC 9 from a visible pane passes in on mode" {
+    let mx = KittyMux.new()
+    let (_, passed) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .On, "\x1b]9;hi\x1b\\")
+    assert passed == "\x1b]9;hi\x1b\\"
+}
+
+test "an OSC 9 terminated by BEL passes with its BEL terminator" {
+    let mx = KittyMux.new()
+    let (_, passed) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .All, "\x1b]9;done\x07")
+    assert passed == "\x1b]9;done\x07"
+}
+
+test "a tmux DCS passthrough unwraps and remaps a kitty transmit" {
+    let mx = KittyMux.new()
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .All, "\x1bPtmux;\x1b\x1b_Ga=t,f=100,t=f,q=2,i=9;L2E=\x1b\x1b\\\x1b\\")
+    assert vt == ""
+    assert outer == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+}
+
+test "a tmux DCS passthrough forwards an OSC 9 to the outer terminal" {
+    let mx = KittyMux.new()
+    let (_, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .All, "\x1bPtmux;\x1b\x1b]9;hi\x1b\x1b\\\x1b\\")
+    assert outer == "\x1b]9;hi\x1b\\"
+}
+
+test "a tmux DCS passthrough is dropped when passthrough is off" {
+    let mx = KittyMux.new()
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1bPtmux;\x1b\x1b_Ga=t,f=100,t=f,q=2,i=9;L2E=\x1b\x1b\\\x1b\\")
+    assert vt == ""
+    assert outer == ""
+}
+
+test "a delete command remaps the outer image with the same delete mode" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let (_, deleted) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=d,d=i,i=7,q=2\x1b\\")
+    assert deleted == "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
+}
+
+test "a delete for an unknown local image emits nothing" {
+    let mx = KittyMux.new()
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=d,d=i,i=7,q=2\x1b\\")
+    assert vt == ""
+    assert outer == ""
+}
+
+priv fn big_block(kib: u64) -> std.bytes.Bytes {
+    let seg = ""
+    for _ in 0..1024u64 {
+        seg.push("a")
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..kib {
+        out.push_str(seg)
+    }
+    out
+}
+
+test "pending APC state is kept per pane across interleaved feeds" {
+    let mx = KittyMux.new()
+    let (v1, o1) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;")
+    assert v1 == ""
+    assert o1 == ""
+    let (_, o2) = feed(mut mx, 2u32, rect_at(20u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert o2 == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+    let (_, o3) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "L2E=\x1b\\")
+    assert o3 == "\x1b_Ga=t,f=100,t=f,q=2,i=2;L2E=\x1b\\"
+}
+
+test "chunk state is kept per pane across interleaved feeds" {
+    let mx = KittyMux.new()
+    let (_, o1) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7,m=1;YWFh\x1b\\")
+    assert o1 == ""
+    let (_, o2) = feed(mut mx, 2u32, rect_at(20u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert o2 == "\x1b_Ga=t,f=100,t=f,q=2,i=2;L2E=\x1b\\"
+    let (_, o3) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Gm=0;Ym9i\x1b\\")
+    assert o3 == "\x1b_Ga=t,f=100,t=f,q=2,i=1,m=1;YWFh\x1b\\\x1b_Gm=0;Ym9i\x1b\\"
+}
+
+test "close_pane clears the pane pending APC prefix" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;")
+    let closed = mx.close_pane(PaneId { raw: 1u32 })
+    assert closed.to_str()? == ""
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "L2E=\x1b\\")
+    assert vt == "L2E=\x1b\\"
+    assert outer == ""
+}
+
+test "close_pane clears the pane chunk state" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7,m=1;YWFh\x1b\\")
+    let closed = mx.close_pane(PaneId { raw: 1u32 })
+    assert closed.to_str()? == "\x1b_Ga=d,d=I,i=1,q=2\x1b\\"
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Gm=0;Ym9i\x1b\\")
+    assert vt == ""
+    assert outer == ""
+}
+
+test "a global delete is never forwarded even when its id is mapped" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=d,d=a,i=7,q=2\x1b\\")
+    assert vt == ""
+    assert outer == ""
+}
+
+test "a range delete is never forwarded even when its id is mapped" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    let (_, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=d,d=r,x=1,y=1,i=7,q=2\x1b\\")
+    assert outer == ""
+}
+
+test "a placement keeps its own placement id, cursor flag, and quiet level" {
+    let mx = KittyMux.new()
+    let (_, placed) = feed(mut mx, 1u32, rect_at(1u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=3,c=2,r=2,C=0,q=1\x1b\\")
+    assert placed == "\x1b7\x1b[1;2H\x1b_Ga=p,i=1,p=3,c=2,r=2,C=0,q=1\x1b\\\x1b8"
+}
+
+test "resize replay keeps the placement id, cursor flag, and quiet level" {
+    let mx = KittyMux.new()
+    let _ = feed(mut mx, 1u32, rect_at(1u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=p,i=7,p=3,c=2,r=2,C=0,q=1\x1b\\")
+    let replay = mx.remap_on_resize(PaneId { raw: 1u32 }, rect_at(5u32, 6u32, 20u32, 8u32), true)
+    assert replay.to_str()? == "\x1b7\x1b[7;6H\x1b_Ga=p,i=1,p=3,c=2,r=2,C=0,q=1\x1b\\\x1b8"
+}
+
+test "a transmit-and-display becomes a transmit then a clipped placement" {
+    let mx = KittyMux.new()
+    let (_, outer) = feed(mut mx, 1u32, rect_at(2u32, 3u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=T,f=100,t=f,q=2,i=7,p=1,c=20,r=10,C=1;L2E=\x1b\\")
+    assert outer == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\\x1b7\x1b[4;3H\x1b_Ga=p,i=1,p=1,c=10,r=4,C=1,q=2\x1b\\\x1b8"
+}
+
+test "a hidden transmit-and-display sends the data but no placement" {
+    let mx = KittyMux.new()
+    let (_, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, false, .Off, "\x1b_Ga=T,f=100,t=f,q=2,i=7,p=1,c=2,r=2,C=1;L2E=\x1b\\")
+    assert outer == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+    let replay = mx.remap_on_resize(PaneId { raw: 1u32 }, rect_at(0u32, 0u32, 10u32, 4u32), true)
+    assert replay.to_str()? == "\x1b7\x1b[1;1H\x1b_Ga=p,i=1,p=1,c=2,r=2,C=1,q=2\x1b\\\x1b8"
+}
+
+test "a chunked transmit-and-display places the image when the final chunk arrives" {
+    let mx = KittyMux.new()
+    let (_, head) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Ga=T,f=100,t=f,q=2,i=7,p=1,c=2,r=2,C=1,m=1;YWFh\x1b\\")
+    assert head == ""
+    let (_, tail) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 10u32, 4u32), 0u32, 0u32, true, .Off, "\x1b_Gm=0;Ym9i\x1b\\")
+    assert tail == "\x1b_Ga=t,f=100,t=f,q=2,i=1,m=1;YWFh\x1b\\\x1b_Gm=0;Ym9i\x1b\\\x1b7\x1b[1;1H\x1b_Ga=p,i=1,p=1,c=2,r=2,C=1,q=2\x1b\\\x1b8"
+}
+
+test "the stream bound is the Kitty 32 MiB chunk limit" {
+    assert MAX_KITTY_BYTES == 33554432u64
+}
+
+test "an over-limit pending sequence is dropped and the pane recovers" {
+    let mx = KittyMux.new()
+    let big = big_block(32768u64)
+    let b = std.bytes.Bytes.new()
+    b.push_str("\x1b_Ga=t,f=100,t=f,q=2,i=7;")
+    b.push_bytes(big.view_of())
+    let out = mx.feed_pane_bytes(PaneId { raw: 1u32 }, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, b.view_of())
+    assert out.vt_bytes.to_str()? == ""
+    assert out.outer_bytes.to_str()? == ""
+    let (vt, outer) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "ok")
+    assert vt == "ok"
+    assert outer == ""
+}
+
+test "an over-limit chunked upload is dropped and the pane recovers" {
+    let mx = KittyMux.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str("\x1b_Ga=t,f=100,t=f,q=2,i=7,m=1;")
+    head.push_bytes(big_block(32767u64).view_of())
+    head.push_str("\x1b\\")
+    let out1 = mx.feed_pane_bytes(PaneId { raw: 1u32 }, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, head.view_of())
+    assert out1.outer_bytes.to_str()? == ""
+    let tail = std.bytes.Bytes.new()
+    tail.push_str("\x1b_Gm=0;")
+    tail.push_bytes(big_block(2u64).view_of())
+    tail.push_str("\x1b\\")
+    let out2 = mx.feed_pane_bytes(PaneId { raw: 1u32 }, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, tail.view_of())
+    assert out2.outer_bytes.to_str()? == ""
+    let (_, again) = feed(mut mx, 1u32, rect_at(0u32, 0u32, 20u32, 10u32), 0u32, 0u32, true, .Off, "\x1b_Ga=t,f=100,t=f,q=2,i=7;L2E=\x1b\\")
+    assert again == "\x1b_Ga=t,f=100,t=f,q=2,i=1;L2E=\x1b\\"
+}

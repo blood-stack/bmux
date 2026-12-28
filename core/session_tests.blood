@@ -1,0 +1,468 @@
+/// Unit tests for `bmuxcore`'s session graph: session/window/pane lifecycle, scoped option
+/// inheritance down to builtin defaults, join-pane retiling, window swaps, window flags, key-table
+/// binding lookup, format context assembly, and copy-mode state kept per pane.
+namespace bmuxcore
+
+priv fn blank_pane(id: PaneId, index: u32) -> Pane {
+    Pane {
+        id: id.clone(),
+        index: index,
+        title: "",
+        options: Vec.new<(str, str)>(),
+        copy: CopyState {
+            active: false,
+            vi: false,
+            cursor: CopyPos { abs_row: 0u64, col: 0u64 },
+            anchor: .None,
+            scroll_top: 0u64,
+            exit_on_bottom: false,
+            copy_status: "",
+        },
+    }
+}
+
+priv fn blank_window(index: u32) -> Window {
+    Window {
+        id: WindowId { raw: 0u32 },
+        index: index,
+        name: "",
+        area: Rect { x: 0u32, y: 0u32, w: 80u32, h: 24u32 },
+        preset: .EvenHorizontal,
+        layout: .Leaf { pane: PaneId { raw: 0u32 } },
+        panes: Vec.new<Pane>(),
+        active_pane: PaneId { raw: 0u32 },
+        zoomed: false,
+        options: Vec.new<(str, str)>(),
+    }
+}
+
+priv fn blank_session() -> Session {
+    Session {
+        id: SessionId { raw: 0u32 },
+        name: "",
+        windows: Vec.new<Window>(),
+        active_window: 0u32,
+        last_window: .None,
+        options: Vec.new<(str, str)>(),
+    }
+}
+
+/// The session the server just created with `name`.
+priv fn named_session(s: Server, sid: SessionId) -> Session {
+    match s.session(sid) {
+        .Ok(ses) => ses,
+        .Err(_) => blank_session(),
+    }
+}
+
+/// The window at `index` inside `ses`, or a blank one.
+priv fn window_of(ses: Session, index: u32) -> Window {
+    for w in ses.windows {
+        if w.index == index {
+            return w.clone()
+        }
+    }
+    blank_window(index)
+}
+
+/// The pane record for `id` inside `w`, or a blank one.
+priv fn pane_of(w: Window, id: u32) -> Pane {
+    for p in w.panes {
+        if p.id.raw == id {
+            return p.clone()
+        }
+    }
+    blank_pane(PaneId { raw: id }, 0u32)
+}
+
+/// One command list holding the single `word`, ready to bind.
+priv fn single(word: str) -> Vec<Vec<str>> {
+    let argv = Vec.new<str>()
+    argv.push(word.clone())
+    let commands = Vec.new<Vec<str>>()
+    commands.push(argv)
+    commands
+}
+
+/// The first word of a found binding, or an empty string.
+priv fn first_word(lookup: Option<Vec<str>>) -> str {
+    match lookup {
+        .Some(argv) => if argv.is_empty() { "" } else { argv[0u64].clone() },
+        .None => "",
+    }
+}
+
+/// An empty format context, used as the fallback when assembly fails.
+priv fn blank_context() -> FormatContext {
+    FormatContext {
+        session_name: "",
+        window_index: 0u32,
+        window_name: "",
+        window_flags: "",
+        pane_index: 0u32,
+        pane_id: 0u32,
+        pane_tty: "",
+        pane_title: "",
+        pane_height: 0u32,
+        pane_width: 0u32,
+        pane_mode: "",
+        copy_cursor_y: 0u32,
+        selection_present: false,
+        window_bigger: false,
+        window_offset_x: 0u32,
+        window_offset_y: 0u32,
+        host_name: "",
+        utc_offset_s: 0i64,
+        user_opts: Vec.new<(str, str)>(),
+    }
+}
+
+/// A session created with `name`, or the zero id when creation fails.
+priv fn created(mut s: Server, name: str) -> SessionId {
+    match s.new_session(name) {
+        .Ok(id) => id,
+        .Err(_) => SessionId { raw: 0u32 },
+    }
+}
+
+/// A window created with `name`, or index 77 when creation fails.
+priv fn added_window(mut s: Server, sid: SessionId, name: str) -> u32 {
+    match s.new_window(sid, name) {
+        .Ok(index) => index,
+        .Err(_) => 77u32,
+    }
+}
+
+/// A pane split off `target`, or the zero id when the split fails.
+priv fn split_in(mut s: Server, sid: SessionId, win: u32, target: PaneId, axis: SplitAxis) -> PaneId {
+    match s.split_pane_in(sid, win, target, axis) {
+        .Ok(pane) => pane,
+        .Err(_) => PaneId { raw: 0u32 },
+    }
+}
+
+/// One window's computed rects, or none when the lookup fails.
+priv fn rects_of(s: Server, sid: SessionId, win: u32) -> Vec<(PaneId, Rect)> {
+    match s.window_rects(sid, win) {
+        .Ok(rects) => rects,
+        .Err(_) => Vec.new<(PaneId, Rect)>(),
+    }
+}
+
+/// One window's flag string, or empty when the lookup fails.
+priv fn flags_of(s: Server, sid: SessionId, win: u32) -> str {
+    match s.window_flags(sid, win) {
+        .Ok(flags) => flags,
+        .Err(_) => "",
+    }
+}
+
+/// One resolved option value, or empty when resolution fails.
+priv fn value_of(s: Server, sid: SessionId, win: u32, pane: Option<PaneId>, name: str) -> str {
+    match s.option(sid, win, pane.clone(), name) {
+        .Ok(value) => value,
+        .Err(_) => "",
+    }
+}
+
+/// The assembled format context for a window, or a blank one when assembly fails.
+priv fn ctx_of(s: Server, sid: SessionId, win: u32) -> FormatContext {
+    match s.format_context(sid, win) {
+        .Ok(ctx) => ctx,
+        .Err(_) => blank_context(),
+    }
+}
+
+/// Pane ids of one window's computed rects, in tree order.
+priv fn rect_ids(rects: Vec<(PaneId, Rect)>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for pair in rects {
+        out.push(pair.0.raw)
+    }
+    out
+}
+
+test "a new session starts with one window and one active pane" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let ses = named_session(s, sid)
+    assert s.sessions.len() == 1u64
+    assert ses.name == "work"
+    assert ses.active_window == 0u32
+    assert ses.last_window.is_none()
+    assert ses.windows.len() == 1u64
+    assert ses.windows[0u64].index == 0u32
+    assert ses.windows[0u64].panes.len() == 1u64
+    assert ses.windows[0u64].active_pane.raw == ses.windows[0u64].panes[0u64].id.raw
+}
+
+test "a split adds a second pane to the window and activates it" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let ses = named_session(s, sid)
+    let pane = ses.windows[0u64].active_pane
+    let fresh = split_in(mut s, sid, 0u32, pane.clone(), .Horizontal)
+    let w = window_of(named_session(s, sid), 0u32)
+    assert w.panes.len() == 2u64
+    assert w.active_pane.raw == fresh.raw
+    assert pane_of(w, fresh.raw).index == 1u32
+    let rects = rects_of(s, sid, 0u32)
+    assert rects.len() == 2u64
+    assert rects[0u64].0.raw == pane.raw
+    assert rects[1u64].0.raw == fresh.raw
+}
+
+test "a split of a pane that is not in the window is refused" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let r = s.split_pane_in(sid, 0u32, PaneId { raw: 99u32 }, .Vertical)
+    assert r.is_err()
+    if r is .Err(e) {
+        assert e is .InvalidTarget { .. }
+    }
+}
+
+test "a new window takes the next index and becomes the active one" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let index = added_window(mut s, sid, "logs")
+    let ses = named_session(s, sid)
+    assert index == 1u32
+    assert ses.windows.len() == 2u64
+    assert ses.active_window == 1u32
+    if ses.last_window is .Some(previous) {
+        assert previous == 0u32
+    }
+    assert window_of(ses, index).name == "logs"
+    assert window_of(ses, index).panes.len() == 1u64
+}
+
+test "killing the last window destroys the session cleanly" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let r = s.kill_window(sid, 0u32)
+    assert r.is_ok()
+    assert s.sessions.is_empty()
+    let gone = s.session(sid)
+    assert gone.is_err()
+    if gone is .Err(e) {
+        assert e is .NoSuchSession { .. }
+    }
+}
+
+test "killing the last pane closes its window and then the session" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    let r = s.kill_pane_in(sid, 0u32, pane)
+    assert r.is_ok()
+    assert s.sessions.is_empty()
+}
+
+test "option lookup prefers the pane over window, session and server" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    s.set_server_option("status", "server")
+    let _ = s.set_session_option(sid, "status", "session")
+    let _ = s.set_window_option(sid, 0u32, "status", "window")
+    let _ = s.set_pane_option(sid, 0u32, pane.clone(), "status", "pane")
+    let value = value_of(s, sid, 0u32, .Some(pane.clone()), "status")
+    assert value == "pane"
+}
+
+test "option lookup falls outward through every unset scope" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    s.set_server_option("escape-time", "9")
+    let windowless = value_of(s, sid, 0u32, .None, "escape-time")
+    assert windowless == "9"
+    let _ = s.set_session_option(sid, "escape-time", "5")
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "escape-time") == "5"
+}
+
+test "option lookup ends at the documented builtin defaults" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "prefix") == "C-b"
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "history-limit") == "50000"
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "mouse") == "on"
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "status") == "on"
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "status-interval") == "60"
+    assert value_of(s, sid, 0u32, .Some(pane.clone()), "escape-time") == "0"
+}
+
+test "an unknown option name is rejected" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let r = s.option(sid, 0u32, .None, "no-such-option")
+    assert r.is_err()
+    if r is .Err(e) {
+        assert e is .InvalidCommand { .. }
+    }
+}
+
+test "join-pane retiles the destination as main-vertical" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let dst = 0u32
+    let src = added_window(mut s, sid, "logs")
+    let _ = s.select_layout(sid, dst, .MainVertical)
+    let moved = window_of(named_session(s, sid), src).active_pane
+    let r = s.join_pane(sid, src, moved.clone(), dst)
+    assert r.is_ok()
+    let w = window_of(named_session(s, sid), dst)
+    assert w.panes.len() == 2u64
+    assert w.active_pane.raw == moved.raw
+    assert w.preset is .MainVertical
+    let rects = rects_of(s, sid, dst)
+    assert rects.len() == 2u64
+    assert rects[0u64].1.x == 0u32
+    assert rects[0u64].1.w == 39u32
+    assert rects[0u64].1.h == 24u32
+    assert rects[1u64].1.x == 40u32
+    assert rects[1u64].1.w == 40u32
+}
+
+test "join-pane closes a source window it empties" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let src = added_window(mut s, sid, "logs")
+    let moved = window_of(named_session(s, sid), src).active_pane
+    let r = s.join_pane(sid, src, moved.clone(), 0u32)
+    assert r.is_ok()
+    let ses = named_session(s, sid)
+    assert ses.windows.len() == 1u64
+    assert ses.active_window == 0u32
+    assert rect_ids(rects_of(s, sid, 0u32)).contains(moved.raw)
+}
+
+test "swap-window -1 keeps the active window on its own content" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let _ = s.new_window(sid, "two")
+    let _ = s.new_window(sid, "three")
+    let r = s.swap_window(sid, 2u32, 1u32)
+    assert r.is_ok()
+    let ses = named_session(s, sid)
+    assert ses.active_window == 1u32
+    assert window_of(ses, 1u32).name == "three"
+    assert window_of(ses, 2u32).name == "two"
+    match ses.last_window {
+        .Some(last) => assert last == 2u32,
+        .None => assert false,
+    }
+    assert flags_of(s, sid, 1u32) == "*"
+    assert flags_of(s, sid, 2u32) == "-"
+}
+
+test "swap-window +1 moves the active window forward" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let _ = s.new_window(sid, "two")
+    let _ = s.select_window(sid, 0u32)
+    let r = s.swap_window(sid, 0u32, 1u32)
+    assert r.is_ok()
+    let ses = named_session(s, sid)
+    assert ses.active_window == 1u32
+    assert window_of(ses, 1u32).name == "work"
+    assert window_of(ses, 0u32).name == "two"
+    assert flags_of(s, sid, 0u32) == "-"
+}
+
+test "the last-window flag marks the previously selected window" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let _ = s.new_window(sid, "two")
+    let _ = s.select_window(sid, 1u32)
+    let _ = s.select_window(sid, 0u32)
+    assert flags_of(s, sid, 0u32) == "*"
+    assert flags_of(s, sid, 1u32) == "-"
+}
+
+test "the zoom flag toggles on and off with repeated zoom" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    let _ = s.zoom_pane(sid, 0u32, pane)
+    assert flags_of(s, sid, 0u32) == "*Z"
+    let _ = s.zoom_pane(sid, 0u32, pane)
+    assert flags_of(s, sid, 0u32) == "*"
+}
+
+test "a marked pane puts the hash flag on its window" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    let _ = s.new_window(sid, "two")
+    s.mark_pane(pane)
+    assert (s.marked_pane() ?? PaneId { raw: 0u32 }).raw == pane.raw
+    assert flags_of(s, sid, 0u32) == "-#"
+    assert flags_of(s, sid, 1u32) == "*"
+    s.unmark_pane()
+    assert s.marked_pane().is_none()
+    assert flags_of(s, sid, 0u32) == "-"
+}
+
+test "binding lookup finds a root binding by canonical key" {
+    let s = Server.new()
+    let _ = s.bind_key(.Root, "C-Space", single("next-window"))
+    assert first_word(s.binding(.Root, "c-Space")) == "next-window"
+}
+
+test "binding lookup finds a prefix binding and ignores other tables" {
+    let s = Server.new()
+    let _ = s.bind_key(.Prefix, "C-b", single("split-window"))
+    assert first_word(s.binding(.Prefix, "ctrl-b")) == "split-window"
+    assert s.binding(.Prefix, "C-b").is_some()
+    assert s.binding(.Root, "C-b").is_none()
+}
+
+test "copy-mode and vi bindings live in separate tables" {
+    let s = Server.new()
+    let _ = s.bind_key(.CopyMode, "q", single("cancel"))
+    let _ = s.bind_key(.CopyModeVi, "q", single("cancel-vi"))
+    assert first_word(s.binding(.CopyMode, "q")) == "cancel"
+    assert first_word(s.binding(.CopyModeVi, "q")) == "cancel-vi"
+    assert s.binding(.Root, "q").is_none()
+}
+
+test "unbinding removes one key from one table only" {
+    let s = Server.new()
+    let _ = s.bind_key(.CopyMode, "q", single("cancel"))
+    let _ = s.bind_key(.CopyModeVi, "q", single("cancel-vi"))
+    let _ = s.unbind_key(.CopyMode, "q")
+    assert s.binding(.CopyMode, "q").is_none()
+    assert s.binding(.CopyModeVi, "q").is_some()
+}
+
+test "a format context expands session, window and flags" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let _ = s.new_window(sid, "logs")
+    let ctx = ctx_of(s, sid, 1u32)
+    assert ctx.session_name == "work"
+    assert ctx.window_index == 1u32
+    assert ctx.window_name == "logs"
+    assert ctx.window_flags == "*"
+    assert ctx.pane_width == 80u32
+    assert expand_format("#{session_name}:#{window_index}:#{window_flags}", ctx, 1790000000i64) == "work:1:*"
+}
+
+test "copy mode toggles the pane's copy state without dropping its cursor" {
+    let s = Server.new()
+    let sid = created(mut s, "work")
+    let pane = named_session(s, sid).windows[0u64].active_pane
+    let _ = s.enter_copy_mode(sid, 0u32, pane.clone(), true)
+    let entered = pane_of(window_of(named_session(s, sid), 0u32), pane.raw)
+    assert entered.copy.active
+    assert entered.copy.vi
+    let ctx = ctx_of(s, sid, 0u32)
+    assert ctx.pane_mode == "copy-mode"
+    let _ = s.leave_copy_mode(sid, 0u32, pane)
+    let left = pane_of(window_of(named_session(s, sid), 0u32), pane.raw)
+    assert !left.copy.active
+    assert left.copy.cursor.abs_row == 0u64
+}

@@ -1,0 +1,73 @@
+/// Length-prefixed framing for the client/server socket: a four-byte little-endian payload length,
+/// a one-byte frame kind, then the payload.
+///
+/// Frame kinds are fixed and numbered in `bmuxcore`'s plan: `Hello`(1), `Attach`(2), `Detach`(3),
+/// `Input`(4), `Resize`(5), `Command`(6), `Render`(7), `Reply`(8), `Error`(9) and `Exit`(10).
+/// A payload is at most `MAX_FRAME_BYTES`; anything larger, and any kind outside `1..=10`, is a
+/// typed error rather than a partially written frame. Decoding is incremental: a buffer that does
+/// not yet hold a whole frame, including its header, decodes to `Ok(None)` and is fed more bytes,
+/// while a complete frame reports how many bytes it consumed so a caller can advance past it.
+namespace bmuxcore
+
+/// The largest payload one frame may carry: 16 MiB, enough for chunked Kitty graphics payloads.
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+
+/// Bytes before a frame's payload: the little-endian payload length and the kind byte.
+const HEADER_BYTES: u64 = 5u64
+
+/// The lowest frame kind, `Hello`.
+const FIRST_KIND: u8 = 1u8
+
+/// The highest frame kind, `Exit`.
+const LAST_KIND: u8 = 10u8
+
+/// Whether `kind` names one of the ten fixed frame kinds.
+priv fn is_frame_kind(kind: u8) -> bool {
+    kind >= FIRST_KIND && kind <= LAST_KIND
+}
+
+/// Encodes one frame as `payload_len: u32 LE`, `kind: u8`, `payload`.
+///
+/// The length counts payload bytes only, so a frame is `5 + payload.len()` bytes. An unknown kind
+/// or a payload over `MAX_FRAME_BYTES` is rejected, so an invalid frame can never reach the socket.
+pub fn encode_frame(kind: u8, payload: [u8]) -> Result<std.bytes.Bytes, Error> {
+    if !is_frame_kind(kind) {
+        return .Err(.ProtocolError { detail: "unknown frame kind" })
+    }
+    let payload_len = payload.len()
+    if payload_len > MAX_FRAME_BYTES {
+        return .Err(.LimitExceeded { detail: "frame payload exceeds 16 MiB" })
+    }
+    let out = std.bytes.Bytes.with_capacity(HEADER_BYTES + payload_len)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_byte(kind)
+    out.push_bytes(payload)
+    .Ok(out)
+}
+
+/// Decodes the first frame in `buf`, returning its kind, payload, and consumed byte count.
+///
+/// A buffer shorter than the five-byte header, or one whose announced payload has not fully
+/// arrived, is `Ok(None)`; the caller keeps the buffer and appends more bytes. An announced payload
+/// length over `MAX_FRAME_BYTES` is `Error.LimitExceeded`, and a kind outside `1..=10` is
+/// `Error.ProtocolError`, both reported as soon as the header itself is readable.
+pub fn try_decode_frame(buf: [u8]) -> Result<Option<(u8, std.bytes.Bytes, u64)>, Error> {
+    if buf.len() < HEADER_BYTES {
+        return .Ok(.None)
+    }
+    let payload_len = std.bytes.load_u32_le(buf, 0u64).to_u64()
+    if payload_len > MAX_FRAME_BYTES {
+        return .Err(.LimitExceeded { detail: "frame payload exceeds 16 MiB" })
+    }
+    let kind = buf[4u64]
+    if !is_frame_kind(kind) {
+        return .Err(.ProtocolError { detail: "unknown frame kind" })
+    }
+    let total = HEADER_BYTES + payload_len
+    if buf.len() < total {
+        return .Ok(.None)
+    }
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    payload.push_bytes(buf[HEADER_BYTES..total])
+    .Ok(.Some((kind, payload, total)))
+}

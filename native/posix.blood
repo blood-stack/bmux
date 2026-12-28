@@ -1,0 +1,281 @@
+/// `bmuxnative`: the only package that talks to C. `native/shim.c` owns the Unix-domain socket,
+/// `poll`, non-blocking I/O, raw `termios`, `TIOCGWINSZ`, the `SIGWINCH` self-pipe, the server
+/// lock, and the `/proc` foreground-process probe, all exported as `bmux_*` symbols.
+///
+/// Every entry is a thin, typed wrapper over one `bmux_*` call: a descriptor is an `Fd`, a wait
+/// entry is a `PollFd`, and a failing call raises `std.os.Errno` with the code the shim reported
+/// (negative C results are `errno`). Nothing here shells out.
+namespace bmuxnative
+
+/// `POLLIN`: there is data to read.
+pub const POLL_IN: i16 = 1i16
+/// `POLLOUT`: the descriptor can take more output.
+pub const POLL_OUT: i16 = 4i16
+/// `POLLERR`: the descriptor is in error.
+pub const POLL_ERR: i16 = 8i16
+/// `POLLHUP`: the peer hung up.
+pub const POLL_HUP: i16 = 16i16
+
+/// One `struct pollfd` (8 bytes): the descriptor to watch, the `POLL_*` events wanted, and the
+/// ones the kernel reported in the same layout C reads and writes.
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+/// A terminal's visible size in character cells and in pixels, matching C's `struct winsize`.
+@repr(C) @derive(Copy, std.Eq)
+pub struct WinSize {
+    pub rows: u16
+    pub cols: u16
+    pub xpixel: u16
+    pub ypixel: u16
+}
+
+/// A terminal's `termios` input, output, control and local flag words, for asserting that raw
+/// mode took effect and that its restore put every bit back.
+@repr(C) @derive(Copy, std.Eq)
+pub struct TtyFlags {
+    pub iflag: u32
+    pub oflag: u32
+    pub cflag: u32
+    pub lflag: u32
+}
+
+/// The C boundary. Callers use the public wrappers below, never these raw entries.
+pub shareable extern service BmuxNative {
+    /// Creates the socket's parent directories `0700`, binds a stream socket `0600`, and listens;
+    /// the returned descriptor is non-blocking and close-on-exec. Fails closed, leaving the file
+    /// untouched, when `path` is a symlink, a non-socket, or a live listener, and reclaims only a
+    /// stale socket this process owns inside a private directory of this process.
+    priv fn listen(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bmux_socket_listen"
+    /// Connects a blocking stream socket to `path`; the descriptor comes back non-blocking.
+    priv fn connect(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bmux_socket_connect"
+    /// Takes the next pending connection, as a non-blocking descriptor; fails `EAGAIN` when none waits.
+    priv fn accept(fd: i32) -> i32 fails { std.os.Errno } = "bmux_socket_accept"
+    /// Closes any descriptor; `EAGAIN` is impossible, so a held lock is released here.
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "bmux_fd_close"
+    /// One read attempt, retrying `EINTR`: bytes read, `0` at end of file, `EAGAIN` when nothing waits.
+    priv fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bmux_read"
+    /// One write attempt, retrying `EINTR`: bytes accepted, which non-blocking may be a prefix. A
+    /// network or Unix socket is written with `MSG_NOSIGNAL`, so a gone peer fails `EPIPE` instead
+    /// of raising `SIGPIPE`; other descriptors keep the ordinary write path.
+    priv fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "bmux_write"
+    /// Sets or clears `O_NONBLOCK` on `fd`.
+    priv fn set_nonblock(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "bmux_set_nonblock"
+    /// Waits up to `timeout_ms` for the entries' events, filling `revents` in place.
+    priv fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "bmux_poll"
+    /// Switches `fd`'s terminal to raw mode, remembering the flags it replaced.
+    priv fn termios_raw(fd: i32) -> i32 fails { std.os.Errno } = "bmux_termios_raw"
+    /// Puts back the flags `termios_raw` remembered for `fd`.
+    priv fn termios_restore(fd: i32) -> i32 fails { std.os.Errno } = "bmux_termios_restore"
+    /// Reads `fd`'s current `termios` flag words into `flags`.
+    priv fn termios_flags(fd: i32, mut flags: TtyFlags) -> i32 fails { std.os.Errno } = "bmux_termios_flags"
+    /// `TIOCGWINSZ` for `fd`, into `size`.
+    priv fn winsize(fd: i32, mut size: WinSize) -> i32 fails { std.os.Errno } = "bmux_winsize"
+    /// `TIOCSWINSZ` for `fd`, applying `size`.
+    priv fn winsize_set(fd: i32, size: WinSize) -> i32 fails { std.os.Errno } = "bmux_winsize_set"
+    /// Opens `path` `0600` and takes an exclusive non-blocking `flock`; `EAGAIN` when another holds it.
+    priv fn lock_file(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bmux_lock_file"
+    /// The permission bits of `path` (the low `07777` of `st_mode`).
+    priv fn path_mode(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bmux_path_mode"
+    /// Creates a non-blocking self-pipe and installs a `SIGWINCH` handler that writes one byte per
+    /// signal; `read_fd` receives its read end.
+    priv fn winch_start(mut read_fd: i32) -> i32 fails { std.os.Errno } = "bmux_winch_start"
+    /// Empties the self-pipe and reports how many signal bytes were pending.
+    priv fn winch_drain() -> i32 fails { std.os.Errno } = "bmux_winch_drain"
+    /// Restores the previous `SIGWINCH` handler and closes the self-pipe.
+    priv fn winch_stop() -> i32 fails { std.os.Errno } = "bmux_winch_stop"
+    /// Raises `SIGWINCH` on this process, so the self-pipe path can be exercised.
+    priv fn winch_raise() -> i32 fails { std.os.Errno } = "bmux_winch_raise"
+    /// The foreground process group from `/proc/<pid>/stat`'s `tpgid`, or a negative value when
+    /// that process has no controlling terminal or its `stat` is unreadable.
+    priv fn proc_tpgid(pid: i32) -> i32 = "bmux_proc_tpgid"
+    /// The command name from `/proc/<pid>/comm`, trailing newline stripped, or `ENOENT`.
+    priv fn proc_comm(pid: i32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bmux_proc_comm"
+    /// A test scaffold: a fresh PTY pair whose slave never claims the caller's controlling
+    /// terminal, so `/proc` foreground probes stay honest.
+    priv fn test_pty_open(mut master: i32, mut slave: i32) -> i32 fails { std.os.Errno } = "bmux_test_pty_open"
+    /// A test scaffold: `0` puts `SIGPIPE` back to its default disposition and unblocks it, `1`
+    /// restores the saved handler and mask. Tests use it to prove a write never raises the signal.
+    priv fn test_sigpipe(mode: i32) -> i32 fails { std.os.Errno } = "bmux_test_sigpipe"
+}
+
+/// An owned descriptor from the shim: a socket, a lock file, or the self-pipe's read end.
+@derive(Copy)
+pub struct Fd {
+    priv raw: i32
+}
+
+/// Opens a Unix-domain stream socket listening at `path`, creating any missing parent directory
+/// `0700` and the socket file `0600`. A stale socket this process owns inside a private directory
+/// is reclaimed so a restart works, while a symlink, a regular file, a stale socket anywhere less
+/// private, or a listener still answering `path` stays untouched and fails closed. The listener is
+/// non-blocking so a `poll`-driven server never blocks in `accept`.
+pub fn Fd.listen(path: str) -> Fd needs { BmuxNative } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+        Fd { raw: BmuxNative.listen(name)? }
+    }
+}
+
+/// Connects to the server socket at `path`. The connection is non-blocking as well.
+pub fn Fd.connect(path: str) -> Fd needs { BmuxNative } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+        Fd { raw: BmuxNative.connect(name)? }
+    }
+}
+
+/// Opens `path` `0600` and holds an exclusive `flock` on it until the descriptor closes: how the
+/// server proves it is the only server for a socket.
+pub fn Fd.lock(path: str) -> Fd needs { BmuxNative } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+        Fd { raw: BmuxNative.lock_file(name)? }
+    }
+}
+
+/// The descriptor number, for `poll` entries and terminal calls.
+pub fn Fd.raw(f: Fd) -> i32 {
+    f.raw
+}
+
+/// Takes the next pending connection on a listening socket, failing `EAGAIN` when none waits.
+pub fn Fd.accept(f: Fd) -> Fd needs { BmuxNative } fails { std.os.Errno } {
+    Fd { raw: BmuxNative.accept(f.raw)? }
+}
+
+/// One read attempt into `buf`: `.Some(n)` with bytes read (`.Some(0)` at end of file), or
+/// `.None` when the socket has nothing yet. Every other `errno` is raised.
+pub fn Fd.read(f: Fd, mut buf: [u8]) -> Option<u64> needs { BmuxNative } fails { std.os.Errno } {
+    let got: Result<i64, i32> = try { .Ok(BmuxNative.read(f.raw, mut buf)?) } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match got {
+        .Ok(n) => .Some(n.to_u64()),
+        .Err(code) => {
+            if code == std.os.EAGAIN { .None } else { fail std.os.Errno { code } }
+        },
+    }
+}
+
+/// One write attempt: bytes accepted, which a non-blocking socket may leave short of `buf`. A
+/// socket whose peer disconnected fails `EPIPE`; the shim keeps `SIGPIPE` from ending the process.
+pub fn Fd.write(f: Fd, buf: [u8]) -> u64 needs { BmuxNative } fails { std.os.Errno } {
+    BmuxNative.write(f.raw, buf)?.to_u64()
+}
+
+/// Sets or clears `O_NONBLOCK`; sockets come back non-blocking, and a client may want blocking reads.
+pub fn Fd.nonblock(f: Fd, on: bool) needs { BmuxNative } fails { std.os.Errno } {
+    let flag: i32 = if on { 1i32 } else { 0i32 }
+    let _ = BmuxNative.set_nonblock(f.raw, flag)?
+}
+
+/// Closes the descriptor, which also releases an `Fd.lock` held through it.
+pub fn Fd.close(f: Fd) needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.close(f.raw)?
+}
+
+/// Waits up to `timeout_ms` for one of `fds` to be ready (`0` returns at once, a negative value
+/// waits indefinitely), fills every entry's `revents`, and returns how many are ready.
+pub fn poll(mut fds: [PollFd], timeout_ms: i32) -> u64 needs { BmuxNative } fails { std.os.Errno } {
+    BmuxNative.poll(mut fds, timeout_ms)?.to_u64()
+}
+
+/// Switches a terminal descriptor to raw mode: no canonical input, no echo, no signal keys, no
+/// output post-processing. The flags it replaced are remembered per descriptor.
+pub fn tty_raw(fd: i32) needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.termios_raw(fd)?
+}
+
+/// Restores the terminal flags remembered for `fd` by `tty_raw`, and forgets them.
+pub fn tty_restore(fd: i32) needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.termios_restore(fd)?
+}
+
+/// `fd`'s current `termios` flag words: what the client writes back to prove its restore.
+pub fn tty_flags(fd: i32) -> TtyFlags needs { BmuxNative } fails { std.os.Errno } {
+    let flags: TtyFlags = TtyFlags { iflag: 0u32, oflag: 0u32, cflag: 0u32, lflag: 0u32 }
+    let _ = BmuxNative.termios_flags(fd, mut flags)?
+    flags
+}
+
+/// `fd`'s visible size. `TIOCGWINSZ` refuses descriptors that are not terminals with `ENOTTY`.
+pub fn winsize(fd: i32) -> WinSize needs { BmuxNative } fails { std.os.Errno } {
+    let size: WinSize = WinSize { rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 }
+    let _ = BmuxNative.winsize(fd, mut size)?
+    size
+}
+
+/// Applies `size` to a terminal descriptor, which is how a pane's PTY follows a window resize.
+pub fn set_winsize(fd: i32, size: WinSize) needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.winsize_set(fd, size)?
+}
+
+/// `path`'s permission bits (the low `07777` of its `st_mode`), for asserting `0700` directories
+/// and `0600` files create what the plan promises.
+pub fn path_mode(path: str) -> u32 needs { BmuxNative } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+        BmuxNative.path_mode(name)?.to_u32()
+    }
+}
+
+/// Creates the `SIGWINCH` self-pipe and returns its read end, for a `poll` entry beside the
+/// sockets: one byte per resize signal, so no handler touches session state. One pipe exists per
+/// process; a second call returns the same read end.
+pub fn winch_start() -> Fd needs { BmuxNative } fails { std.os.Errno } {
+    let fd: i32 = -1i32
+    let _ = BmuxNative.winch_start(mut fd)?
+    Fd { raw: fd }
+}
+
+/// Empties the self-pipe and reports how many resize signals were pending.
+pub fn winch_drain() -> u64 needs { BmuxNative } fails { std.os.Errno } {
+    BmuxNative.winch_drain()?.to_u64()
+}
+
+/// Raises `SIGWINCH` on this process, as the kernel does when a terminal is resized.
+pub fn winch_raise() needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.winch_raise()?
+}
+
+/// Restores the previous `SIGWINCH` handler and closes the self-pipe, so a later `winch_start`
+/// begins cleanly.
+pub fn winch_stop() needs { BmuxNative } fails { std.os.Errno } {
+    let _ = BmuxNative.winch_stop()?
+}
+
+/// The foreground process group of `pid`: the process a pane runs in the foreground. `.None`
+/// when it has no controlling terminal, so nothing is interactively in front.
+pub fn tpgid(pid: i32) -> Option<i32> needs { BmuxNative } {
+    let found: i32 = BmuxNative.proc_tpgid(pid)
+    if found >= 0i32 { .Some(found) } else { .None }
+}
+
+/// The command name `/proc/<pid>/comm` holds, trailing newline stripped. `.None` when the process
+/// is gone or its name does not decode.
+pub fn process_comm(pid: i32) -> Option<str> needs { BmuxNative } {
+    let buf: [u8; 256] = [0u8; 256]
+    let got: Result<i32, i32> = try { .Ok(BmuxNative.proc_comm(pid, mut buf)?) } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let n: i32 = match got {
+        .Ok(count) => count,
+        .Err(_) => 0i32,
+    }
+    if n <= 0i32 { return .None }
+    .Some(std.text.from_utf8_lossy(buf[0u64..n.to_u64()]))
+}
+
+/// The command name of the process group `pid` runs in the foreground, which is what the
+/// vim-aware `M-h/j/k/l` checks: a pane whose front process is not the shell forwards the keys.
+pub fn foreground_comm(pid: i32) -> Option<str> needs { BmuxNative } {
+    match tpgid(pid) {
+        .Some(group) => process_comm(group),
+        .None => .None,
+    }
+}
